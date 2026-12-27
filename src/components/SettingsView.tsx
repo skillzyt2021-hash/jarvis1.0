@@ -389,7 +389,7 @@ export function SettingsView({
             <div>
               <p className="text-sm text-[var(--text-primary)]">Reasoning Depth</p>
               <p className="text-xs text-[var(--text-secondary)]">
-                Free flagship reasoning: Groq GPT-OSS 120B on Bridge & Gemini Helium thinking on web.
+                Free reasoning: Groq GPT-OSS 120B / Qwen3.8 + live web search, weather & memory.
               </p>
             </div>
             <div className="inline-flex p-1 rounded-xl bg-[var(--surface-subtle)]">

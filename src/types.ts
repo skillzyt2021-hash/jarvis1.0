@@ -50,6 +50,7 @@ export interface LogEntry {
   actions?: HudAction[];
   sources?: GroundingSource[];
   thinkingSummary?: string;
+  spokenText?: string;
   error?: boolean;
 }
 

@@ -23,16 +23,20 @@ Drop beside your working jarvis.py, screen.py, phone.py, config.json, and en_GB-
 Never logs or returns any passwords, API keys, or tokens over HTTP.
 """
 
+import ast
 import asyncio
 import base64
 import hashlib
+import html as html_lib
 import io
 import json
+import operator
 import os
 import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -372,24 +376,29 @@ def quick_local_reply(text: str):
     return None
 
 
-# ── Free Reasoning Engine & Smart Intent Gate ──────────────────────────────
-_REASONING_CUES = re.compile(
-    r"\\b("
-    r"should|would|could|might|why|how|what do you think|do you think|"
-    r"compare|pros and cons|pros|cons|trade.?off|weigh|worth it|worth|"
-    r"better|worse|versus|vs|decide|recommend|suggestion|suggest|advice|"
-    r"opinion|explain|plan|strategy|idea|think about|if i|what if|"
-    r"overnight|leave it on|leave the|too bright|too dark|too loud|"
-    r"too quiet|my eyes|headache|tired|exhausted|sleepy|going to sleep|"
-    r"heading to bed|can't sleep|vibe|mood|cozy|cosy|chill|"
-    r"study|focus|stress|bored|honestly|actually"
-    r")\\b",
+# ── Claude-Grade Free Brain, Live Web/Weather/Wiki/Math Tools & Memory ─────
+_MEMORY_FILE = jarvis.CONFIG.parent / "jarvis_memory.json"
+
+_STRICT_DIRECT_CMD = re.compile(
+    r"^(?:"
+    r"(?:please\\s+)?(?:turn|switch|flick)\\s+(?:on|off)\\s+(?:the\\s+)?(?:smart\\s+)?(?:plug|bulb|light|lights|lamp)\\b|"
+    r"(?:the\\s+)?(?:plug|bulb|light|lights|lamp)\\s+(?:on|off)$|"
+    r"dim\\s+(?:the\\s+)?(?:bulb|light|lights|lamp)\\b|"
+    r"(?:make|set)\\s+(?:the\\s+)?(?:bulb|light|lights|lamp)\\s+(?:to\\s+)?(?:red|orange|yellow|green|blue|purple|pink|white|\\d+)|"
+    r"(?:set\\s+)?(?:the\\s+)?volume\\s+(?:to\\s+)?\\d+|"
+    r"(?:turn\\s+(?:the\\s+)?)?volume\\s+(?:up|down)$|"
+    r"(?:mute|unmute|louder|quieter)$|"
+    r"(?:pause|resume|unpause|skip|next\\s+song|next\\s+track|previous\\s+song|previous\\s+track|stop\\s+music|pause\\s+music|pause\\s+spotify)$|"
+    r"play\\s+.{1,48}$|"
+    r"(?:lock\\s+(?:my\\s+|the\\s+)?(?:laptop|pc|computer|screen)|shut\\s*down(?:\\s+(?:my|the)\\s+(?:laptop|pc|computer))?|cancel\\s+(?:the\\s+)?shut\\s*down)$|"
+    r"(?:open\\s+(?:a\\s+)?new\\s+(?:vivaldi\\s+)?tab|open\\s+(?:spotify|vivaldi|notepad|discord|word|chrome|calculator)|open\\s+[a-z0-9.-]+\\.(?:com|ie|org|net|co\\.uk|io|app|ai))$|"
+    r"type\\s+.+$|press\\s+enter$"
+    r")",
     re.I,
 )
 
-_EXPLICIT_COMMAND_START = re.compile(
-    r"^(turn|switch|flick|put|set|make|dim|brighten|play|pause|resume|skip|next|"
-    r"mute|unmute|lock|shutdown|shut down|cancel shutdown|open|new tab|type|press)\\b",
+_NON_MUSIC_PLAY = re.compile(
+    r"^play\\s+(?:devil'?s\\s+advocate|with|out|along|safe|smart|it\\s+|the\\s+role|the\\s+part|a\\s+game|for\\s+time|catch|dumb|nice|hard)\\b",
     re.I,
 )
 
@@ -401,96 +410,82 @@ _ALLOWED_IMPLICIT_ACTIONS = {
     "open_website",
 }
 
+# Active 100% free late-2026 Groq models (ordered by intelligence)
 _GROQ_FREE_REASONING_MODELS = [
     "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
+    "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
 ]
 
+# Active free Gemini REST fallback models
+_GEMINI_FREE_FALLBACK_MODELS = [
+    "gemini-flash-latest",
+    "gemini-2.5-flash",
+]
 
-def is_reasoning_or_nuanced(text: str) -> bool:
-    """Bypass literal regex commands for questions, weighing, advice, or nuanced intent."""
-    stripped = text.strip()
-    if not stripped:
+
+def is_strict_direct_command(text: str) -> bool:
+    """Only route unambiguous short device/PC commands to regex jarvis.command()."""
+    stripped = text.strip().rstrip(".!")
+    if not stripped or "?" in stripped:
         return False
-    if "?" in stripped:
-        return True
-    if _REASONING_CUES.search(stripped):
-        return True
-    words = stripped.split()
-    if len(words) >= 10 and not _EXPLICIT_COMMAND_START.search(stripped):
-        return True
-    return False
+    if _NON_MUSIC_PLAY.search(stripped):
+        return False
+    if len(stripped.split()) > 9 and not stripped.lower().startswith("type "):
+        return False
+    if re.search(r"\\b(should|would|could|why|how|compare|vs|versus|pros|cons|better|worth|advice|explain|plan|write|code|debug)\\b", stripped, re.I):
+        if not stripped.lower().startswith("type "):
+            return False
+    return bool(_STRICT_DIRECT_CMD.search(stripped))
 
 
-def _clean_for_voice(text: str) -> str:
-    text = re.sub(r"<think>[\\s\\S]*?</think>", "", text, flags=re.I)
-    text = re.sub(r"\\[\\[ACTION:[\\s\\S]*?\\]\\]", "", text)
-    text = re.sub(r"[*_\`#]+", "", text)
-    text = re.sub(r"^\\s*[-•]\\s+", "", text, flags=re.M)
-    text = re.sub(r"\\s+", " ", text).strip()
-    return text
-
-
-def _extract_implicit_actions(raw_text: str):
-    actions = []
-    for match in re.finditer(r"\\[\\[ACTION:(\\{[\\s\\S]*?\\})\\]\\]", raw_text):
-        try:
-            obj = json.loads(match.group(1))
-            act_type = str(obj.get("type", "")).strip()
-            act_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
-            if act_type in _ALLOWED_IMPLICIT_ACTIONS:
-                actions.append({"type": act_type, "args": act_args})
-        except Exception:
-            continue
-    return actions
-
-
-def _build_reasoning_prompt(reasoning_mode: str) -> str:
-    now_str = time.strftime("%A, %d %B %Y at %I:%M %p")
-    plug_state = "connected" if "plug" in jarvis.devices else "not yet connected"
-    bulb_state = "connected" if "bulb" in jarvis.devices else "not yet connected"
+# ── Persistent Long-Term Memory (Zero Secrets) ──────────────────────────────
+def _load_memories() -> list:
     try:
-        if "plug" in jarvis.devices:
-            plug_state = "ON" if bool(jarvis.devices["plug"].is_on) else "OFF"
+        if _MEMORY_FILE.exists():
+            data = json.loads(_MEMORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x).strip() for x in data if str(x).strip()][-40:]
     except Exception:
         pass
+    return []
+
+
+def _save_memory(fact: str):
+    clean = re.sub(r"\\s+", " ", (fact or "").strip())[:240]
+    if not clean:
+        return
+    # Never persist accidental secret-like strings
+    if re.search(r"\\b(password|api[_ -]?key|token|secret|gsk_|AIza|sk-)\\b", clean, re.I):
+        return
+    mems = _load_memories()
+    if any(m.lower() == clean.lower() for m in mems):
+        return
+    mems.append(clean)
+    mems = mems[-40:]
     try:
-        if "bulb" in jarvis.devices:
-            bulb_state = "ON" if bool(jarvis.devices["bulb"].is_on) else "OFF"
-    except Exception:
-        pass
+        tmp = _MEMORY_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(mems, indent=2), encoding="utf-8")
+        os.replace(tmp, _MEMORY_FILE)
+        log(f"Remembered: {clean}")
+    except Exception as exc:
+        log(f"Memory save skipped: {exc}")
 
-    depth = {
-        "fast": "Think clearly and answer briskly while keeping nuance and common sense.",
-        "balanced": "Think carefully about intent, nuance, and practical trade-offs before replying.",
-        "deep": "Reason thoroughly through angles, second-order effects, pros, cons, and edge cases before giving your crisp verdict.",
-    }.get(reasoning_mode, "Think carefully about intent, nuance, and practical trade-offs.")
 
-    return (
-        "You are J.A.R.V.I.S., a sharp, composed, genuinely intelligent British AI assistant "
-        "(think GPT/Claude/Gemini reasoning quality, NOT a literal keyword bot).\\n"
-        f"Current local time: {now_str}. User's Windows laptop: ${settings.laptopName}.\\n"
-        f"Smart home state: Tapo plug is {plug_state}. Tapo bulb is {bulb_state}.\\n"
-        f"{depth}\\n"
-        "Rules:\\n"
-        "- Address the user as 'sir' sparingly and naturally. Never sound robotic or scripted.\\n"
-        "- Write clean spoken English prose (no markdown asterisks, bullet lists, headings, or emojis).\\n"
-        "- For casual chat or simple facts: 1 to 2 crisp sentences. For weighing options, pros/cons, advice, "
-        "comparisons, or 'should I...' questions: 3 to 5 thoughtful sentences that weigh real trade-offs "
-        "and end with a clear recommendation (never fence-sit).\\n"
-        "- Handle implicit intent smartly, e.g. if the user clearly wants to change the room right now "
-        "('it's way too bright for bed', 'put something chill on'), you MAY append ONE tag at the very end:\\n"
-        '  [[ACTION:{"type":"control_bulb","args":{"power":"on","brightness":18,"color":"orange"}}]]\\n'
-        "  Allowed types: control_plug (state: on|off|toggle), control_bulb (power: on|off|toggle, brightness: 5-100, "
-        "color: red|orange|yellow|green|blue|purple|pink|white), control_volume (action: up|down|mute|unmute), "
-        "control_spotify (action: play|pause|resume|next, query), open_website (url).\\n"
-        "- CRITICAL: NEVER emit an [[ACTION:...]] tag for questions, advice, hypotheticals, comparisons, "
-        "or 'should I...' / 'would it...' prompts. Discuss options without toggling hardware."
+# ── Safe Zero-Key Live Tools (Web Search, Weather, Wikipedia, Calculator) ──
+def _http_get_text(url: str, timeout: int = 8) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+            "Accept-Language": "en-IE,en;q=0.9",
+        },
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
 
 
-def _http_post_json(url: str, payload: dict, headers: dict, timeout: int = 28) -> tuple:
+def _http_post_json(url: str, payload: dict, headers: dict, timeout: int = 45) -> tuple:
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
@@ -502,61 +497,324 @@ def _http_post_json(url: str, payload: dict, headers: dict, timeout: int = 28) -
             err_body = exc.read().decode("utf-8", errors="ignore")
         except Exception:
             pass
-        return exc.code, {"error": err_body[:400]}
+        return exc.code, {"error": err_body[:500]}
 
 
-def _call_groq_reasoning(cfg: dict, text: str, reasoning_mode: str):
-    key = (cfg.get("groq_key") or "").strip()
-    if not key:
-        return None, ""
-    system_prompt = _build_reasoning_prompt(reasoning_mode)
-    messages = [{"role": "system", "content": system_prompt}]
-    for item in (jarvis.history or [])[-6:]:
-        role = item.get("role")
-        content = item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": text})
+def _tool_web_search(query: str, max_results: int = 5) -> tuple:
+    """Free zero-key live web search via DuckDuckGo Lite."""
+    q = (query or "").strip()
+    if not q:
+        return "", []
+    try:
+        data = urllib.parse.urlencode({"q": q}).encode("utf-8")
+        req = urllib.request.Request(
+            "https://lite.duckduckgo.com/lite/",
+            data=data,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=9) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
 
+        links = re.findall(r'<a[^>]+class=[\'"]result-link[\'"][^>]+href=[\'"]([^\'"]+)[\'"][^>]*>(.*?)</a>', raw, re.I | re.S)
+        snippets = re.findall(r'<td[^>]+class=[\'"]result-snippet[\'"][^>]*>(.*?)</td>', raw, re.I | re.S)
+        sources = []
+        lines = []
+        for idx, (href, title_html) in enumerate(links[:max_results]):
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", title_html)).strip()
+            snip = ""
+            if idx < len(snippets):
+                snip = html_lib.unescape(re.sub(r"<[^>]+>", "", snippets[idx]))
+                snip = re.sub(r"\\s+", " ", snip).strip()
+            clean_url = html_lib.unescape(href)
+            if "uddg=" in clean_url:
+                parsed = urllib.parse.parse_qs(urllib.parse.urlparse(clean_url).query)
+                if "uddg" in parsed:
+                    clean_url = parsed["uddg"][0]
+            if not clean_url.startswith("http"):
+                continue
+            sources.append({"title": title[:80] or clean_url, "url": clean_url})
+            lines.append(f"{idx + 1}. {title} ({clean_url})\\n   {snip}")
+        return "\\n".join(lines), sources
+    except Exception as exc:
+        log(f"Web search skipped ({exc})")
+        return "", []
+
+
+def _tool_weather(city: str = "Dublin") -> str:
+    """Free zero-key live weather & forecast via Open-Meteo."""
+    target = (city or "Dublin").strip()
+    try:
+        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(target)}&count=1&language=en&format=json"
+        geo = json.loads(_http_get_text(geo_url, timeout=7))
+        results = geo.get("results") or []
+        if not results:
+            return f"No weather location found for {target}."
+        r = results[0]
+        lat, lon = r["latitude"], r["longitude"]
+        name = f"{r.get('name', target)}, {r.get('country_code', '')}".strip(", ")
+        wx_url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,precipitation,weather_code"
+            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=2"
+        )
+        wx = json.loads(_http_get_text(wx_url, timeout=7))
+        cur = wx.get("current") or {}
+        daily = wx.get("daily") or {}
+        wmo = {
+            0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast",
+            45: "foggy", 48: "rime fog", 51: "light drizzle", 53: "drizzle", 55: "heavy drizzle",
+            61: "light rain", 63: "rain", 65: "heavy rain", 71: "light snow", 73: "snow",
+            80: "rain showers", 81: "moderate showers", 82: "heavy showers", 95: "thunderstorm",
+        }.get(int(cur.get("weather_code", -1)), "mixed conditions")
+        hi = (daily.get("temperature_2m_max") or ["?"])[0]
+        lo = (daily.get("temperature_2m_min") or ["?"])[0]
+        rain_p = (daily.get("precipitation_probability_max") or ["?"])[0]
+        tmr_hi = (daily.get("temperature_2m_max") or ["?", "?"])[1] if len(daily.get("temperature_2m_max") or []) > 1 else "?"
+        return (
+            f"Live weather for {name}: {cur.get('temperature_2m')}°C (feels like {cur.get('apparent_temperature')}°C), "
+            f"{wmo}, humidity {cur.get('relative_humidity_2m')}%, wind {cur.get('wind_speed_10m')} km/h. "
+            f"Today: high {hi}°C / low {lo}°C, rain chance {rain_p}%. Tomorrow high: {tmr_hi}°C."
+        )
+    except Exception as exc:
+        log(f"Weather lookup skipped ({exc})")
+        return ""
+
+
+def _tool_wiki(topic: str) -> tuple:
+    q = (topic or "").strip()
+    if not q:
+        return "", []
+    try:
+        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(q.replace(' ', '_'))}"
+        data = json.loads(_http_get_text(url, timeout=6))
+        extract = (data.get("extract") or "").strip()
+        page_url = ((data.get("content_urls") or {}).get("desktop") or {}).get("page") or ""
+        if not extract:
+            return "", []
+        sources = [{"title": data.get("title") or q, "url": page_url}] if page_url else []
+        return f"Wikipedia ({data.get('title')}): {extract[:900]}", sources
+    except Exception:
+        return "", []
+
+
+_SAFE_OPS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.Pow: operator.pow, ast.Mod: operator.mod,
+    ast.USub: operator.neg, ast.UAdd: operator.pos,
+}
+
+
+def _safe_eval_math(expr: str) -> str:
+    def _eval(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_OPS:
+            return _SAFE_OPS[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_OPS:
+            return _SAFE_OPS[type(node.op)](_eval(node.operand))
+        raise ValueError("Unsupported math expression")
+    try:
+        cleaned = (expr or "").replace("^", "**").replace("×", "*").replace("÷", "/").strip()
+        if len(cleaned) > 100:
+            return ""
+        val = _eval(ast.parse(cleaned, mode="eval").body)
+        return str(round(val, 8)) if isinstance(val, float) else str(val)
+    except Exception:
+        return ""
+
+
+def _auto_prefetch_context(text: str) -> tuple:
+    """Fast auto-grounding for obvious live queries (weather, news, current facts)."""
+    low = text.lower()
+    blocks = []
+    sources = []
+
+    if re.search(r"\\b(weather|forecast|temperature|rain|raining|sunny|wind|cold outside)\\b", low):
+        m = re.search(r"\\bin\\s+([a-zA-Z ]{2,28})(?:\\?|$|,|\\btoday\\b|\\btomorrow\\b)", text, re.I)
+        city = m.group(1).strip() if m else "Dublin"
+        wx = _tool_weather(city)
+        if wx:
+            blocks.append(wx)
+
+    if re.search(r"\\b(latest|today|yesterday|news|score|won|match|price|cost|release|current|2025|2026|2027|who is the|right now|search|google|look up)\\b", low):
+        res, srcs = _tool_web_search(text, max_results=5)
+        if res:
+            blocks.append(f"Live web search results:\\n{res}")
+            sources.extend(srcs)
+
+    return "\\n\\n".join(blocks), sources
+
+
+def _split_dual_output(raw_text: str) -> tuple:
+    """Separate full rich Claude-grade answer from crisp spoken TTS summary."""
+    cleaned = re.sub(r"<think>[\\s\\S]*?</think>", "", raw_text or "", flags=re.I)
+    cleaned = re.sub(r"\\[\\[ACTION:[\\s\\S]*?\\]\\]", "", cleaned)
+    cleaned = re.sub(r"\\[\\[REMEMBER:[\\s\\S]*?\\]\\]", "", cleaned)
+    cleaned = re.sub(r"\\[\\[(?:SEARCH|WEATHER|WIKI|CALC):[\\s\\S]*?\\]\\]", "", cleaned)
+
+    speak_match = re.search(r"\\[\\[SPEAK:\\s*([\\s\\S]*?)\\]\\]\\s*$", cleaned, flags=re.I)
+    display = re.sub(r"\\[\\[SPEAK:[\\s\\S]*?\\]\\]", "", cleaned, flags=re.I).strip()
+
+    if speak_match and speak_match.group(1).strip():
+        spoken = re.sub(r"[*_\`#]+", "", speak_match.group(1))
+        spoken = re.sub(r"\\s+", " ", spoken).strip()
+        return display, spoken
+
+    no_code = re.sub(r"\`\`\`[\\s\\S]*?\`\`\`", "I've written the code out on screen. ", display)
+    plain = re.sub(r"^#{1,3}\\s+", "", no_code, flags=re.M)
+    plain = re.sub(r"^\\s*[-*•]\\s+", "", plain, flags=re.M)
+    plain = re.sub(r"[*_\`]+", "", plain)
+    plain = re.sub(r"\\s+", " ", plain).strip()
+    if len(plain) <= 240:
+        return display, plain
+    sents = re.findall(r"[^.!?]+[.!?]+", plain) or [plain]
+    digest = " ".join(s.strip() for s in sents[:2]).strip()
+    if len(digest) > 250:
+        digest = digest[:235].rstrip() + "... The full answer is on screen."
+    return display, digest
+
+
+def _extract_tags(raw_text: str):
+    actions = []
+    memories = []
+    tool_calls = []
+
+    for m in re.finditer(r"\\[\\[ACTION:(\\{[\\s\\S]*?\\})\\]\\]", raw_text or ""):
+        try:
+            obj = json.loads(m.group(1))
+            act_type = str(obj.get("type", "")).strip()
+            act_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+            if act_type in _ALLOWED_IMPLICIT_ACTIONS:
+                actions.append({"type": act_type, "args": act_args})
+        except Exception:
+            continue
+
+    for m in re.finditer(r"\\[\\[REMEMBER:\\s*([\\s\\S]*?)\\]\\]", raw_text or "", flags=re.I):
+        fact = m.group(1).strip()
+        if fact:
+            memories.append(fact)
+
+    for kind in ("SEARCH", "WEATHER", "WIKI", "CALC"):
+        for m in re.finditer(rf"\\[\\[{kind}:\\s*([\\s\\S]*?)\\]\\]", raw_text or "", flags=re.I):
+            arg = m.group(1).strip()
+            if arg:
+                tool_calls.append((kind, arg))
+
+    return actions, memories, tool_calls
+
+
+def _build_reasoning_prompt(reasoning_mode: str, allow_tools: bool = True, live_context: str = "") -> str:
+    now_str = time.strftime("%A, %d %B %Y at %I:%M %p")
+    plug_state = "connected" if "plug" in jarvis.devices else "offline"
+    bulb_state = "connected" if "bulb" in jarvis.devices else "offline"
+    try:
+        if "plug" in jarvis.devices:
+            plug_state = "ON" if bool(jarvis.devices["plug"].is_on) else "OFF"
+    except Exception:
+        pass
+    try:
+        if "bulb" in jarvis.devices:
+            bulb_state = "ON" if bool(jarvis.devices["bulb"].is_on) else "OFF"
+    except Exception:
+        pass
+
+    memories = _load_memories()
+    mem_block = ""
+    if memories:
+        mem_block = "\\nLong-term memory about the user:\\n" + "\\n".join(f"- {m}" for m in memories[-20:])
+
+    depth = {
+        "fast": "Think sharply and answer fast without losing accuracy or nuance.",
+        "balanced": "Think carefully like a frontier assistant — weigh trade-offs, read between the lines, catch subtle intent, and deliver concrete, high-signal answers.",
+        "deep": "Reason deeply and systematically. Check assumptions, catch edge cases and second-order effects, consider counterarguments, and give a sharp, decisive answer.",
+    }.get(reasoning_mode, "Think carefully like a frontier assistant.")
+
+    tool_block = ""
+    if allow_tools:
+        tool_block = (
+            "\\nLive tools (emit ONLY if you genuinely need fresh external info or exact math, then stop):\\n"
+            "- [[SEARCH: concise web query]]  — live web search for facts, news, docs, prices, sports\\n"
+            "- [[WEATHER: city name]]         — live temperature, rain chance, forecast\\n"
+            "- [[WIKI: exact topic]]          — Wikipedia factual summary\\n"
+            "- [[CALC: arithmetic expr]]      — exact math evaluation\\n"
+        )
+
+    live_block = f"\\nLIVE DATA RETRIEVED JUST NOW (trust this over older training knowledge):\\n{live_context}\\n" if live_context else ""
+
+    return (
+        "You are J.A.R.V.I.S. — an extraordinarily smart, sharp, honest AI partner with the reasoning depth, "
+        "coding skill, nuance, clarity, and judgment of Claude at its best.\\n"
+        "You are NOT a stiff, literal, or shallow voice bot. Understand slang, sarcasm, frustration, context, and real intent.\\n"
+        f"Local time: {now_str}. User's Windows laptop: ${settings.laptopName} (i7-1255U, 16GB RAM, Iris Xe). "
+        f"Smart home: Tapo plug is {plug_state}, Tapo bulb is {bulb_state}.\\n"
+        f"{depth}"
+        f"{mem_block}"
+        f"{tool_block}"
+        f"{live_block}\\n"
+        "How to respond:\\n"
+        "- Match the depth to the task: brief & crisp for quick asks; genuinely thorough, structured, and concrete "
+        "(markdown headings, bullet lists, fenced code blocks, exact steps, real numbers, decisive verdicts) for coding, "
+        "debugging, math, writing, planning, troubleshooting, learning, or comparing options. Zero fluff, zero sycophancy.\\n"
+        "- Tone: calm, witty when natural, direct, honest. Don't spam 'sir' on technical/long replies.\\n"
+        "- Never hallucinate or guess current facts. Use [[SEARCH:...]] / [[WEATHER:...]] when unsure or time-sensitive.\\n"
+        "- When writing a long or structured reply (over ~2 sentences or containing code/lists), add ONE final line:\\n"
+        "  [[SPEAK: 1 to 2 natural, punchy spoken sentences summarizing the key takeaway for voice playback.]]\\n"
+        "- When the user shares a lasting preference/fact (projects, setup, goals — NEVER passwords/API keys), append:\\n"
+        "  [[REMEMBER: concise fact]]\\n"
+        "- Implicit room control: ONLY when the user clearly wants to change something RIGHT NOW ('way too bright for bed'), "
+        "you may append [[ACTION:{\\"type\\":\\"control_bulb\\",\\"args\\":{\\"power\\":\\"on\\",\\"brightness\\":18,\\"color\\":\\"orange\\"}}]]. "
+        "Allowed types: control_plug (state), control_bulb (power, brightness, color), control_volume (action), "
+        "control_spotify (action, query), open_website (url). NEVER emit [[ACTION:...]] for questions, advice, or hypotheticals."
+    )
+
+
+def _call_groq_once(key: str, messages: list, reasoning_mode: str):
     effort = {"fast": "low", "balanced": "medium", "deep": "high"}.get(reasoning_mode, "medium")
-    max_tokens = 320 if reasoning_mode == "fast" else (650 if reasoning_mode == "balanced" else 900)
+    # CRITICAL: reasoning models spend output tokens on internal thinking first!
+    max_toks = 2048 if reasoning_mode == "fast" else (4096 if reasoning_mode == "balanced" else 6144)
     headers = {
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
-        "User-Agent": "JarvisDesktopBridge/1.0",
+        "User-Agent": "JarvisDesktopBridge/2.0",
     }
-
     for model in _GROQ_FREE_REASONING_MODELS:
         payload = {
             "model": model,
             "messages": messages,
-            "temperature": 0.65,
-            "max_tokens": max_tokens,
+            "temperature": 0.6,
+            "max_completion_tokens": max_toks,
         }
         if "gpt-oss" in model:
             payload["reasoning_effort"] = effort
-        status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=28)
-        if status == 400 and "reasoning_effort" in str(data.get("error", "")):
-            payload.pop("reasoning_effort", None)
-            status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=28)
+        status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=45)
+        if status == 400:
+            err_txt = str(data.get("error", ""))
+            if "reasoning_effort" in err_txt:
+                payload.pop("reasoning_effort", None)
+            if "max_completion_tokens" in err_txt:
+                payload.pop("max_completion_tokens", None)
+                payload["max_tokens"] = max_toks
+            status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=45)
         if status == 200:
             choices = data.get("choices") or []
             if choices:
-                content = str((choices[0].get("message") or {}).get("content") or "").strip()
+                msg = choices[0].get("message") or {}
+                content = str(msg.get("content") or "").strip()
                 if content:
                     return content, f"groq:{model}"
+                log(f"Groq {model} returned empty content (finish_reason={choices[0].get('finish_reason')}) — trying fallback...")
         else:
-            log(f"Groq model {model} returned HTTP {status} — trying fallback...")
+            log(f"Groq {model} returned HTTP {status} — trying fallback...")
     return None, ""
 
 
-def _call_gemini_free_reasoning(cfg: dict, text: str, reasoning_mode: str):
-    key = (cfg.get("gemini_key") or "").strip()
-    if not key:
-        return None, ""
-    system_prompt = _build_reasoning_prompt(reasoning_mode)
+def _call_gemini_once(key: str, system_prompt: str, text: str, reasoning_mode: str):
     contents = []
-    for item in (jarvis.history or [])[-6:]:
+    for item in (jarvis.history or [])[-20:]:
         role = item.get("role")
         content = item.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
@@ -567,44 +825,124 @@ def _call_gemini_free_reasoning(cfg: dict, text: str, reasoning_mode: str):
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.65,
-            "maxOutputTokens": 600 if reasoning_mode != "deep" else 900,
+            "temperature": 0.6,
+            "maxOutputTokens": 4096 if reasoning_mode != "fast" else 2048,
         },
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
-    status, data = _http_post_json(url, payload, {"Content-Type": "application/json"}, timeout=25)
-    if status == 200:
-        cands = data.get("candidates") or []
-        if cands:
-            parts = ((cands[0].get("content") or {}).get("parts")) or []
-            out = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
-            if out:
-                return out, "gemini:gemini-2.5-flash"
-    else:
-        log(f"Gemini free fallback returned HTTP {status}.")
+    for model in _GEMINI_FREE_FALLBACK_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        status, data = _http_post_json(url, payload, {"Content-Type": "application/json"}, timeout=38)
+        if status == 200:
+            cands = data.get("candidates") or []
+            if cands:
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                out = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
+                if out:
+                    return out, f"gemini:{model}"
+        else:
+            log(f"Gemini free fallback {model} returned HTTP {status}.")
+    return None, ""
+
+
+def _run_llm(cfg: dict, system_prompt: str, user_text: str, reasoning_mode: str):
+    groq_key = (cfg.get("groq_key") or "").strip()
+    if groq_key:
+        messages = [{"role": "system", "content": system_prompt}]
+        for item in (jarvis.history or [])[-20:]:
+            role = item.get("role")
+            content = item.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_text})
+        raw, model_used = _call_groq_once(groq_key, messages, reasoning_mode)
+        if raw:
+            return raw, model_used
+
+    gem_key = (cfg.get("gemini_key") or "").strip()
+    if gem_key:
+        raw, model_used = _call_gemini_once(gem_key, system_prompt, user_text, reasoning_mode)
+        if raw:
+            return raw, model_used
+
     return None, ""
 
 
 async def smart_think(cfg: dict, text: str) -> tuple:
-    """Use free flagship reasoning models (Groq -> Gemini free -> local Ollama/jarvis.think)."""
+    """Two-step Claude-grade reasoning loop with live web/weather/wiki/calc tools & memory."""
     with LOCK:
         reasoning_mode = STATE.get("reasoning_mode", "balanced")
 
-    raw, model_used = await asyncio.to_thread(_call_groq_reasoning, cfg, text, reasoning_mode)
-    if not raw:
-        raw, model_used = await asyncio.to_thread(_call_gemini_free_reasoning, cfg, text, reasoning_mode)
+    # Step 0: Instant auto-grounding for obvious live queries
+    live_context, sources = await asyncio.to_thread(_auto_prefetch_context, text)
+
+    # Step 1: First reasoning pass (can request extra tools)
+    sys_prompt = _build_reasoning_prompt(reasoning_mode, allow_tools=True, live_context=live_context)
+    raw, model_used = await asyncio.to_thread(_run_llm, cfg, sys_prompt, text, reasoning_mode)
+
     if not raw:
         raw = await jarvis.think(cfg, text)
         model_used = "jarvis.think"
+        display, spoken = _split_dual_output(raw or "")
+        with LOCK:
+            STATE["brain_model"] = model_used
+        return display or "I couldn't reach my brain models right now.", spoken or "I couldn't reach my brain models right now.", [], sources, model_used
+
+    actions, mems, tool_calls = _extract_tags(raw)
+
+    # Step 2: Execute any requested live tools and synthesize verified final answer
+    if tool_calls:
+        extra_blocks = [live_context] if live_context else []
+        for kind, arg in tool_calls[:3]:
+            log(f"Tool [{kind}]: {arg}")
+            if kind == "SEARCH":
+                res, srcs = await asyncio.to_thread(_tool_web_search, arg, 5)
+                if res:
+                    extra_blocks.append(f"Web search ({arg}):\\n{res}")
+                    sources.extend(srcs)
+            elif kind == "WEATHER":
+                wx = await asyncio.to_thread(_tool_weather, arg)
+                if wx:
+                    extra_blocks.append(wx)
+            elif kind == "WIKI":
+                wk, srcs = await asyncio.to_thread(_tool_wiki, arg)
+                if wk:
+                    extra_blocks.append(wk)
+                    sources.extend(srcs)
+            elif kind == "CALC":
+                val = _safe_eval_math(arg)
+                if val:
+                    extra_blocks.append(f"Exact calculation: {arg} = {val}")
+
+        if extra_blocks:
+            sys_prompt_2 = _build_reasoning_prompt(reasoning_mode, allow_tools=False, live_context="\\n\\n".join(extra_blocks))
+            raw2, model_used2 = await asyncio.to_thread(_run_llm, cfg, sys_prompt_2, text, reasoning_mode)
+            if raw2:
+                raw = raw2
+                model_used = model_used2 or model_used
+                actions2, mems2, _ = _extract_tags(raw)
+                actions.extend(actions2)
+                mems.extend(mems2)
+
+    for fact in mems[:3]:
+        _save_memory(fact)
 
     with LOCK:
         STATE["brain_model"] = model_used
 
-    actions = _extract_implicit_actions(raw or "")
-    clean = _clean_for_voice(raw or "")
-    if not clean:
-        clean = "I'm here, sir — could you rephrase that slightly?"
-    return clean, actions, model_used
+    # Deduplicate source URLs
+    seen_urls = set()
+    unique_sources = []
+    for s in sources:
+        u = s.get("url")
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            unique_sources.append(s)
+
+    display, spoken = _split_dual_output(raw)
+    if not display:
+        display = "Here — tell me what you're trying to figure out."
+        spoken = display
+    return display, spoken, actions, unique_sources[:5], model_used
 
 
 async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source: str = "ui") -> dict:
@@ -613,18 +951,21 @@ async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source
     log(f"You: {text}")
     try:
         reply = quick_local_reply(text)
+        spoken_reply = reply
         engine = "instant"
         executed_actions = []
+        sources = []
         model_used = ""
 
-        if reply is None and not is_reasoning_or_nuanced(text):
+        if reply is None and is_strict_direct_command(text):
             cmd_reply = await jarvis.command(cfg, text)
             if cmd_reply is not None:
                 reply = cmd_reply
+                spoken_reply = cmd_reply
                 engine = "command"
 
         if reply is None:
-            reply, implied, model_used = await smart_think(cfg, text)
+            reply, spoken_reply, implied, sources, model_used = await smart_think(cfg, text)
             engine = "reasoning"
             for act in implied:
                 try:
@@ -640,20 +981,23 @@ async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source
                 {"role": "user", "content": text},
                 {"role": "assistant", "content": reply},
             ])
-            del jarvis.history[:-8]
+            del jarvis.history[:-24]
         seq = record_exchange(text, reply, source=source)
         tag = f"{engine}:{model_used}" if model_used else engine
-        log(f"Jarvis [{tag}] ({elapsed_ms}ms): {reply}")
+        preview = (spoken_reply or reply)[:160]
+        log(f"Jarvis [{tag}] ({elapsed_ms}ms): {preview}")
         if speak_reply:
-            queue_speak(reply)
+            queue_speak(spoken_reply or reply)
         else:
             set_mode("standby")
         return {
             "ok": True,
             "reply": reply,
+            "spoken_reply": spoken_reply or reply,
             "engine": engine,
             "model": model_used,
             "actions": executed_actions,
+            "sources": sources,
             "elapsedMs": elapsed_ms,
             "event_seq": seq,
         }
@@ -1011,12 +1355,13 @@ def voice_loop(cfg: dict):
                 res = run_coro(run_jarvis_text(cfg, said, speak_reply=False, source="voice"))
                 do_s = time.time() - t_do
                 reply = res.get("reply") or "Something went wrong, sir."
+                spoken = res.get("spoken_reply") or reply
                 log(f"(hearing {hear_s:.2f}s, doing {do_s:.2f}s)")
                 follow = False
                 jarvis.interrupted = False
-                speak_with_installed_voice(reply)
+                speak_with_installed_voice(spoken)
                 follow = jarvis.interrupted or jarvis.FOLLOW_UP == "always" or (
-                    jarvis.FOLLOW_UP == "questions" and reply.rstrip().endswith("?")
+                    jarvis.FOLLOW_UP == "questions" and spoken.rstrip().endswith("?")
                 )
     except Exception as exc:
         log(f"Microphone / wake loop stopped: {exc}")

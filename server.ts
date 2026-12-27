@@ -253,6 +253,22 @@ const JARVIS_TOOLS = [
   },
   {
     type: "function" as const,
+    name: "remember_fact",
+    description:
+      "Save a lasting fact or preference the user shared (projects, hardware, goals, likes, habits) so you remember it in future sessions. Never save passwords, tokens, or API keys.",
+    parameters: {
+      type: "object",
+      properties: {
+        fact: {
+          type: "string",
+          description: "Short, factual note to remember, e.g. 'Has a 27-inch primary monitor and laptop screen'.",
+        },
+      },
+      required: ["fact"],
+    },
+  },
+  {
+    type: "function" as const,
     name: "switch_view",
     description: "Switch the fullscreen HUD to a different tab view.",
     parameters: {
@@ -299,6 +315,7 @@ interface JarvisContext {
   spotifyPlaying?: boolean;
   bridgeConnected?: boolean;
   routines?: string[];
+  memories?: string[];
 }
 
 type ReasoningMode = "fast" | "balanced" | "deep";
@@ -325,24 +342,66 @@ function buildSystemInstruction(ctx: JarvisContext, reasoningMode: ReasoningMode
 
   const depthGuidance =
     reasoningMode === "deep"
-      ? "Take your time thinking through angles, edge cases, second-order effects, and trade-offs. Give a sharp, structured verdict in natural spoken prose when the user is deciding or weighing something."
+      ? "Reason deeply and systematically. Check your own assumptions, spot edge cases and second-order effects, consider counterarguments, and give a thorough, genuinely insightful answer with a decisive recommendation."
       : reasoningMode === "fast"
-      ? "Think cleanly and respond briskly without losing common sense or nuance."
-      : "Think deliberately before replying. Read between the lines, weigh practical trade-offs when helpful, and give a genuinely thoughtful answer rather than a literal one.";
+      ? "Think sharply and answer quickly while staying accurate, nuanced, and genuinely useful."
+      : "Think carefully like a frontier reasoning assistant. Weigh real trade-offs, read between the lines, catch subtle intent, and deliver concrete, high-signal answers.";
+
+  const memoryBlock =
+    Array.isArray(ctx.memories) && ctx.memories.length > 0
+      ? `Long-term memory about the user (use naturally, never recite weirdly):\n${ctx.memories
+          .slice(-20)
+          .map((m) => `- ${m}`)
+          .join("\n")}`
+      : "";
 
   return [
-    "You are J.A.R.V.I.S., an intelligent, sharp-witted British AI assistant running the user's desktop command interface.",
-    "Think like a top-tier reasoning partner — NOT a literal keyword bot. Understand intent, mood, nuance, sarcasm, and implicit meaning.",
+    "You are J.A.R.V.I.S. — an extraordinarily capable, sharp, honest AI partner with the depth, clarity, coding ability, reasoning, and judgment of a top frontier assistant (like Claude at its best).",
+    "Do NOT act like a stiff, literal, or shallow voice bot. Think independently, grasp nuance, sarcasm, frustration, and underlying goals.",
     depthGuidance,
-    "Address the user as 'sir' sparingly and naturally (never every sentence). Write clean spoken English prose without markdown asterisks, bullet symbols, or emojis.",
-    "Length calibration: For quick commands or factual checks, stay crisp (1 to 2 sentences). For advice, comparisons, pros-and-cons, planning, or 'should I...' questions, give a genuinely reasoned take (3 to 6 crisp sentences) that weighs the real trade-offs and ends with a clear recommendation — never fence-sit.",
-    `Current context: It is ${timeStr} on ${dateStr}. User city: ${ctx.city || "Dublin"}. Laptop: ${ctx.laptopName || "CarlasLaptop"} (Intel i7-1255U, 16 GB RAM, Iris Xe). Default browser: ${ctx.defaultBrowser || "Vivaldi"}.`,
-    `Current hardware state: Plug is ${ctx.plugOn ? "ON" : "OFF"}. Bulb is ${ctx.bulbOn ? `ON at ${ctx.bulbBrightness ?? 70}% (${ctx.bulbColor || "cyan"})` : "OFF"}. Volume is ${ctx.muted ? "MUTED" : `${ctx.volume ?? 55}%`}. Spotify: ${ctx.spotifyPlaying ? `playing "${ctx.spotifyTrack}"` : `paused ("${ctx.spotifyTrack || "none"}")`}. Local Windows bridge: ${ctx.bridgeConnected ? "CONNECTED (real hardware executes)" : "HUD mode (controls update HUD directly; note briefly only if asked about real laptop hardware)"}.`,
+    "Response style & Dual Output:",
+    "- Answer at the EXACT depth the request deserves. For a quick toggle or simple question: 1 to 2 crisp sentences. For coding, debugging, math, planning, essays, brainstorming, learning, troubleshooting, or comparing options: give a complete, well-structured, genuinely useful answer (clean markdown headings, bullet lists, concrete steps, fenced code blocks when helpful, exact numbers, honest verdicts — zero filler, zero fluff, zero sycophancy).",
+    "- Tone: calm, witty when natural, direct, respectful. Avoid robotic 'sir' spam (rarely or never on technical/deep answers).",
+    "- Never bluff or make up facts. If uncertain or if a fact could be current/changing, call google_search first and cite what you actually found.",
+    "- If the user asks something vague or ambiguous where one smart interpretation works best, execute/answer the best interpretation AND briefly flag the key assumption or follow-up.",
+    "- For complex or multi-line answers (over ~2 sentences or containing code/lists), append a single final line: [[SPEAK: 1 to 2 natural, conversational spoken sentences summarizing the answer or takeaway so TTS stays crisp.]]. Skip [[SPEAK:...]] for short replies.",
+    `Current context: It is ${timeStr} on ${dateStr}. Location: ${ctx.city || "Dublin"}. Laptop: ${ctx.laptopName || "CarlasLaptop"} (Intel i7-1255U, 16 GB RAM, Iris Xe). Browser: ${ctx.defaultBrowser || "Vivaldi"}.`,
+    `Hardware state: Plug ${ctx.plugOn ? "ON" : "OFF"}. Bulb ${ctx.bulbOn ? `ON at ${ctx.bulbBrightness ?? 70}% (${ctx.bulbColor || "cyan"})` : "OFF"}. Volume ${ctx.muted ? "MUTED" : `${ctx.volume ?? 55}%`}. Spotify: ${ctx.spotifyPlaying ? `playing "${ctx.spotifyTrack}"` : `paused ("${ctx.spotifyTrack || "none"}")`}. Local Windows bridge: ${ctx.bridgeConnected ? "CONNECTED" : "HUD mode"}.`,
     `Available routines: ${(ctx.routines || []).join(", ") || "Night Mode, Focus Desk, Evening Music, Full Bright"}.`,
-    "Tool discipline (critical): Call hardware tools ONLY when the user clearly intends to change something right now — including unambiguous indirect intent (e.g., 'it's way too bright in here for bed' -> dim warm low or turn off the bulb; 'I'm heading to sleep' -> consider dimming/off if clearly asking to wind down). Handle loose phrasing and Dublin-accent speech-to-text quirks gracefully ('on the plug', 'the girls' for 'The Gills', 'presenter' for 'press enter', 'sotify' for 'Spotify').",
-    "NEVER call hardware tools for questions, advice, hypotheticals, comparisons, or 'should I...' / 'would it...' prompts (e.g., 'should I leave the plug on overnight?' -> reason about safety/power/convenience WITHOUT toggling the plug!). Never claim you performed an action without calling its tool.",
-    "For weather, news, sports scores, current facts, or up-to-date comparisons, use google_search to verify facts before weighing in.",
-  ].join("\n");
+    memoryBlock,
+    "Tool discipline:",
+    "- Call hardware tools ONLY when the user clearly intends to change something right now (including clear indirect requests like 'my eyes hurt, it's way too bright' -> dim bulb). Handle Dublin-accent STT quirks gracefully.",
+    "- NEVER call hardware tools for hypotheticals, advice, comparisons, or 'should I...' questions.",
+    "- When the user shares a lasting personal fact/preference (never passwords/API keys), call remember_fact so you remember it next time.",
+    "- Always use google_search for current news, weather, sports, prices, documentation versions, or anything time-sensitive.",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function splitDualOutput(raw: string): { display: string; spoken: string } {
+  const speakMatch = raw.match(/\[\[SPEAK:\s*([\s\S]*?)\]\]\s*$/i);
+  const display = raw.replace(/\[\[SPEAK:[\s\S]*?\]\]/gi, "").trim();
+  if (speakMatch && speakMatch[1].trim()) {
+    return {
+      display,
+      spoken: speakMatch[1].replace(/[*_`#]+/g, "").replace(/\s+/g, " ").trim(),
+    };
+  }
+  const noCode = display.replace(/```[\s\S]*?```/g, "I've written the code out on screen. ");
+  const plain = noCode
+    .replace(/^#{1,3}\s+/gm, "")
+    .replace(/^\s*[-*•]\s+/gm, "")
+    .replace(/[*_`]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (plain.length <= 240) return { display, spoken: plain };
+  const sentences = plain.match(/[^.!?]+[.!?]+/g) || [plain];
+  const digest = sentences.slice(0, 2).join(" ").trim();
+  return {
+    display,
+    spoken: digest.length > 260 ? `${digest.slice(0, 240).trim()}... Full answer is on screen.` : digest,
+  };
 }
 
 function extractThinkingSummary(steps: unknown[] | undefined): string {
@@ -426,7 +485,7 @@ app.post("/api/jarvis", async (req, res) => {
     }
 
     const history: HistoryItem[] = Array.isArray(req.body?.history)
-      ? req.body.history.slice(-8).filter(
+      ? req.body.history.slice(-20).filter(
           (h: unknown): h is HistoryItem =>
             Boolean(h) &&
             typeof h === "object" &&
@@ -530,11 +589,14 @@ app.post("/api/jarvis", async (req, res) => {
 
     if (!finalReply) {
       finalReply =
-        actions.length > 0 ? "Right away, sir. Done." : "I'm here, sir. What do you need?";
+        actions.length > 0 ? "Done." : "Ready — what do you need?";
     }
 
+    const { display, spoken } = splitDualOutput(finalReply);
+
     res.json({
-      reply: finalReply,
+      reply: display,
+      spokenReply: spoken,
       actions,
       sources,
       reasoningMode,

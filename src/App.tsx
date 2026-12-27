@@ -52,12 +52,14 @@ import { RoutinesView } from "./components/RoutinesView";
 import { BridgeView } from "./components/BridgeView";
 import { SettingsView } from "./components/SettingsView";
 import { ScreensaverOverlay } from "./components/ScreensaverOverlay";
+import { MessageContent } from "./components/MessageContent";
 
 const STORAGE_KEYS = {
   settings: "jarvis_apple_settings_v2",
   hardware: "jarvis_apple_hardware_v2",
   routines: "jarvis_apple_routines_v2",
   logs: "jarvis_apple_logs_v2",
+  memories: "jarvis_memories_v1",
 };
 
 function loadJson<T>(key: string, fallback: T): T {
@@ -147,6 +149,7 @@ export default function App() {
   );
 
   const [mode, setMode] = useState<OrbMode>("standby");
+  const [memories, setMemories] = useState<string[]>(() => loadArray<string>(STORAGE_KEYS.memories, []));
   const [inputText, setInputText] = useState("");
   const [interimText, setInterimText] = useState("");
   const [activeReply, setActiveReply] = useState("Good to see you, sir.");
@@ -200,6 +203,7 @@ export default function App() {
   const hardwareRef = useRef(hardware);
   const routinesRef = useRef(routines);
   const logsRef = useRef(logs);
+  const memoriesRef = useRef(memories);
   const bridgeRef = useRef(bridge);
   const handleCommandRef = useRef<(raw: string) => Promise<void>>(async () => {});
   const startListeningRef = useRef<() => void>(() => {});
@@ -266,6 +270,15 @@ export default function App() {
   useEffect(() => {
     bridgeRef.current = bridge;
   }, [bridge]);
+
+  useEffect(() => {
+    memoriesRef.current = memories;
+    try {
+      localStorage.setItem(STORAGE_KEYS.memories, JSON.stringify(memories.slice(-40)));
+    } catch {
+      // ignore
+    }
+  }, [memories]);
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
@@ -777,6 +790,15 @@ export default function App() {
           }
           break;
         }
+        case "remember_fact": {
+          const fact = typeof a.fact === "string" ? a.fact.trim() : "";
+          if (fact && !/\b(password|api[_ -]?key|token|secret)\b/i.test(fact)) {
+            setMemories((prev) =>
+              prev.some((m) => m.toLowerCase() === fact.toLowerCase()) ? prev : [...prev.slice(-39), fact]
+            );
+          }
+          break;
+        }
         case "run_routine": {
           const rName = String(a.name || "").toLowerCase();
           const match = routinesRef.current.find((r) => r.name.toLowerCase() === rName);
@@ -849,9 +871,11 @@ export default function App() {
           const data = (await resp.json()) as {
             ok?: boolean;
             reply?: string;
+            spoken_reply?: string;
             engine?: string;
             model?: string;
             actions?: HudAction[];
+            sources?: GroundingSource[];
             elapsedMs?: number;
             event_seq?: number;
             error?: string;
@@ -861,14 +885,17 @@ export default function App() {
             bridgeEventSeqRef.current = data.event_seq;
           }
           const reply = data.reply || "Done, sir.";
+          const spoken = data.spoken_reply || reply;
           setActiveReply(reply);
           setMode(shutdownCountdown !== null ? "alert" : "standby");
           appendLog({
             role: "jarvis",
             text: reply,
+            spokenText: spoken,
             elapsedMs: data.elapsedMs ?? Math.round(performance.now() - started),
             engine: "bridge",
             actions: data.actions,
+            sources: data.sources,
           });
           // Mirror real hardware actions executed by the bridge onto local UI tiles
           const mirrorLocalAction = (act: HudAction) => {
@@ -891,7 +918,7 @@ export default function App() {
             if (fastMirror) fastMirror.actions.forEach(mirrorLocalAction);
           }
           if (!useBridgePiper) {
-            void speak(reply, { allowFollowUp: true });
+            void speak(spoken, { allowFollowUp: true });
           }
           return;
         } catch (err) {
@@ -936,7 +963,7 @@ export default function App() {
             reasoningMode: s.reasoningMode || "balanced",
             history: logsRef.current
               .filter((l) => l.role === "user" || l.role === "jarvis")
-              .slice(-6)
+              .slice(-20)
               .map((l) => ({ role: l.role === "user" ? "user" : "assistant", text: l.text })),
             context: {
               city: s.city,
@@ -953,11 +980,13 @@ export default function App() {
               spotifyPlaying: hw.spotifyPlaying,
               bridgeConnected: false,
               routines: routinesRef.current.map((r) => r.name),
+              memories: memoriesRef.current.slice(-20),
             },
           }),
         });
         const data = (await resp.json()) as {
           reply?: string;
+          spokenReply?: string;
           actions?: HudAction[];
           sources?: GroundingSource[];
           thinkingSummary?: string;
@@ -967,12 +996,14 @@ export default function App() {
         if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
         const actions = Array.isArray(data.actions) ? data.actions : [];
         actions.forEach(executeAction);
-        const reply = data.reply || "Done, sir.";
+        const reply = data.reply || "Done.";
+        const spoken = data.spokenReply || reply;
         setActiveReply(reply);
         setMode(shutdownCountdown !== null ? "alert" : "standby");
         appendLog({
           role: "jarvis",
           text: reply,
+          spokenText: spoken,
           elapsedMs: data.elapsedMs ?? Math.round(performance.now() - started),
           engine: "gemini",
           actions,
@@ -982,7 +1013,7 @@ export default function App() {
         const playingMusic = actions.some(
           (a) => a.type === "control_spotify" && a.args.action === "play"
         );
-        void speak(reply, { allowFollowUp: !playingMusic });
+        void speak(spoken, { allowFollowUp: !playingMusic });
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Could not reach Jarvis.";
         playSfx("error", settingsRef.current.sfxEnabled);
@@ -1730,8 +1761,17 @@ export default function App() {
                 </p>
               )}
               <p className="font-display text-base sm:text-lg font-normal text-[var(--text-secondary)] leading-relaxed line-clamp-2">
-                {activeReply}
+                {activeReply.replace(/```[\s\S]*?```/g, "[code] ").replace(/[*_`#]+/g, "")}
               </p>
+              {(activeReply.length > 130 || activeReply.includes("```") || activeReply.includes("\n")) && (
+                <button
+                  type="button"
+                  onClick={() => setTranscriptOpen(true)}
+                  className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                >
+                  Read full answer
+                </button>
+              )}
             </div>
 
             {/* Sleek Glass Floating Command Bar */}
@@ -2053,7 +2093,7 @@ export default function App() {
 
           {/* Slide-over Transcript Drawer */}
           {transcriptOpen && (
-            <div className="fixed top-14 right-0 bottom-0 w-full sm:w-[360px] apple-float border-l border-[var(--border)] z-30 flex flex-col p-4 gap-3 animate-apple-in">
+            <div className="fixed top-14 right-0 bottom-0 w-full sm:w-[480px] apple-float border-l border-[var(--border)] z-30 flex flex-col p-4 gap-3 animate-apple-in">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-[var(--text-primary)]">Transcript</h2>
                 <button
@@ -2072,7 +2112,7 @@ export default function App() {
                     className={`flex ${entry.role === "user" ? "justify-end" : "justify-start"}`}
                   >
                     <div
-                      className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed ${
+                      className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
                         entry.role === "user"
                           ? ""
                           : entry.error
@@ -2085,10 +2125,14 @@ export default function App() {
                           : undefined
                       }
                     >
-                      <p className="whitespace-pre-wrap">{entry.text}</p>
+                      {entry.role === "jarvis" ? (
+                        <MessageContent text={entry.text} />
+                      ) : (
+                        <p className="whitespace-pre-wrap">{entry.text}</p>
+                      )}
                       {entry.sources && entry.sources.length > 0 && (
-                        <div className="mt-1.5 pt-1.5 border-t border-[var(--border)] flex flex-wrap gap-x-2.5 gap-y-1">
-                          {entry.sources.slice(0, 3).map((src, i) => (
+                        <div className="mt-2 pt-1.5 border-t border-[var(--border)] flex flex-wrap gap-x-2.5 gap-y-1">
+                          {entry.sources.slice(0, 4).map((src, i) => (
                             <a
                               key={i}
                               href={src.url}
@@ -2096,7 +2140,7 @@ export default function App() {
                               rel="noreferrer"
                               className="text-[11px] text-[var(--accent)] hover:underline inline-flex items-center gap-1"
                             >
-                              <span className="truncate max-w-[160px]">{src.title || src.url}</span>
+                              <span className="truncate max-w-[180px]">{src.title || src.url}</span>
                               <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                             </a>
                           ))}
