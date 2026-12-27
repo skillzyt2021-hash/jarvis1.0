@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, session, shell } = require("electron");
+const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, screen, session, shell } = require("electron");
 const { spawn, execFileSync, execSync } = require("child_process");
 const fs = require("fs");
 const http = require("http");
@@ -27,6 +27,7 @@ const MIME_TYPES = {
 };
 
 let mainWindow = null;
+let screensaverWindows = [];
 let tray = null;
 let staticServer = null;
 let bridgeProcess = null;
@@ -338,6 +339,70 @@ function startStaticServer() {
   });
 }
 
+function closeScreensaverWindows() {
+  const existing = screensaverWindows;
+  screensaverWindows = [];
+  for (const win of existing) {
+    if (win && !win.isDestroyed()) {
+      try {
+        win.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function launchScreensaver() {
+  closeScreensaverWindows();
+  const displays = screen.getAllDisplays();
+  if (!displays.length) return { ok: false, count: 0 };
+
+  // Largest display (e.g. 27" monitor) gets the 3D Holographic Core; smaller (laptop) gets Auxiliary Wing
+  const sorted = [...displays].sort(
+    (a, b) => b.bounds.width * b.bounds.height - a.bounds.width * a.bounds.height
+  );
+
+  const icon = fs.existsSync(ICON_PATH) ? nativeImage.createFromPath(ICON_PATH) : undefined;
+  sorted.forEach((disp, index) => {
+    const role = index === 0 ? "primary" : "secondary";
+    const { x, y, width, height } = disp.bounds;
+    const win = new BrowserWindow({
+      x,
+      y,
+      width,
+      height,
+      frame: false,
+      fullscreen: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      autoHideMenuBar: true,
+      backgroundColor: "#060605",
+      title: `J.A.R.V.I.S. Screensaver (${role})`,
+      icon,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false,
+        preload: path.join(__dirname, "preload.cjs"),
+      },
+    });
+    win.loadURL(`http://${UI_HOST}:${UI_PORT}/?screensaver=1&role=${role}`);
+    win.once("ready-to-show", () => {
+      if (!win.isDestroyed()) {
+        win.setFullScreen(true);
+        win.show();
+      }
+    });
+    win.on("closed", () => {
+      screensaverWindows = screensaverWindows.filter((w) => w !== win);
+    });
+    screensaverWindows.push(win);
+  });
+  return { ok: true, count: sorted.length };
+}
+
 function showWindow() {
   if (!mainWindow) {
     createWindow();
@@ -394,6 +459,11 @@ function buildTrayMenu() {
   const loginSettings = app.getLoginItemSettings();
   return Menu.buildFromTemplate([
     { label: "Open J.A.R.V.I.S.", click: () => showWindow() },
+    {
+      label: "Launch Screensaver (All Displays)",
+      accelerator: "CommandOrControl+Alt+J",
+      click: () => launchScreensaver(),
+    },
     { type: "separator" },
     {
       label: "Start on Windows Login",
@@ -469,6 +539,29 @@ if (!gotSingleLock) {
       startBridge();
       return { ok: true };
     });
+    ipcMain.handle("jarvis:launch-screensaver", () => {
+      return launchScreensaver();
+    });
+    ipcMain.handle("jarvis:exit-screensaver", () => {
+      closeScreensaverWindows();
+      return { ok: true };
+    });
+    ipcMain.handle("jarvis:get-displays", () => {
+      return screen.getAllDisplays().map((d) => ({
+        id: d.id,
+        width: d.bounds.width,
+        height: d.bounds.height,
+        primary: d.id === screen.getPrimaryDisplay().id,
+      }));
+    });
+    try {
+      globalShortcut.register("CommandOrControl+Alt+J", () => {
+        if (screensaverWindows.length > 0) closeScreensaverWindows();
+        else launchScreensaver();
+      });
+    } catch {
+      // ignore shortcut registration error
+    }
     try {
       await startStaticServer();
     } catch {
@@ -481,6 +574,8 @@ if (!gotSingleLock) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    closeScreensaverWindows();
+    globalShortcut.unregisterAll();
     stopBridge();
     if (staticServer) {
       try {

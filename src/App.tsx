@@ -10,6 +10,7 @@ import {
   Mic,
   MicOff,
   Minimize2,
+  MonitorPlay,
   NotebookPen,
   Radio,
   Square,
@@ -50,6 +51,7 @@ import { HomeView } from "./components/HomeView";
 import { RoutinesView } from "./components/RoutinesView";
 import { BridgeView } from "./components/BridgeView";
 import { SettingsView } from "./components/SettingsView";
+import { ScreensaverOverlay } from "./components/ScreensaverOverlay";
 
 const STORAGE_KEYS = {
   settings: "jarvis_apple_settings_v2",
@@ -166,6 +168,15 @@ export default function App() {
     message: "",
   });
   const [scanningTapo, setScanningTapo] = useState(false);
+  const [screensaverActive, setScreensaverActive] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).get("screensaver") === "1";
+  });
+  const [screensaverRole, setScreensaverRole] = useState<"primary" | "secondary">(() => {
+    if (typeof window === "undefined") return "primary";
+    const r = new URLSearchParams(window.location.search).get("role");
+    return r === "secondary" ? "secondary" : "primary";
+  });
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Audio refs for reactive orb
@@ -1357,6 +1368,46 @@ export default function App() {
     }
   };
 
+  const handleLaunchScreensaver = async () => {
+    if (typeof window !== "undefined" && window.jarvisDesktop?.launchScreensaver) {
+      await window.jarvisDesktop.launchScreensaver();
+      return;
+    }
+    setScreensaverRole("primary");
+    setScreensaverActive(true);
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+    } catch {
+      // ignore iframe restriction
+    }
+  };
+
+  const handleExitScreensaver = useCallback(async () => {
+    const isWindowMode =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("screensaver") === "1";
+    if (isWindowMode && window.jarvisDesktop?.exitScreensaver) {
+      await window.jarvisDesktop.exitScreensaver();
+      return;
+    }
+    setScreensaverActive(false);
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleCopySecondScreenUrl = async () => {
+    const url = `${window.location.origin}${window.location.pathname}?screensaver=1&role=secondary`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setActiveReply("2nd screen link copied — open it on your laptop monitor and press F11.");
+    } catch {
+      setActiveReply(`Open ${url} on your other monitor.`);
+    }
+  };
+
   const handleOrbClick = () => {
     if (shutdownCountdown !== null) {
       setShutdownCountdown(null);
@@ -1559,6 +1610,15 @@ export default function App() {
             className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition cursor-pointer"
           >
             {settings.autoSpeak ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLaunchScreensaver()}
+            aria-label="Launch screensaver"
+            title="Screensaver (Ctrl+Alt+J in desktop app)"
+            className="p-2 rounded-lg text-[var(--text-secondary)] hover:text-[var(--accent)] hover:bg-[var(--surface-hover)] transition cursor-pointer"
+          >
+            <MonitorPlay className="w-4 h-4" />
           </button>
           <button
             type="button"
@@ -2143,6 +2203,38 @@ export default function App() {
             <span>Unlock</span>
           </button>
         </div>
+      )}
+
+      {/* Dual-Monitor Film-Style J.A.R.V.I.S. Screensaver */}
+      {screensaverActive && (
+        <ScreensaverOverlay
+          role={screensaverRole}
+          mode={mode}
+          colors={colors}
+          settings={settings}
+          hardware={hardware}
+          bridge={bridge}
+          activeReply={activeReply}
+          interimText={interimText}
+          audioLevelRef={audioLevelRef}
+          freqDataRef={freqDataRef}
+          onSwitchRole={() =>
+            setScreensaverRole((r) => (r === "primary" ? "secondary" : "primary"))
+          }
+          onExit={() => void handleExitScreensaver()}
+          onOrbClick={handleOrbClick}
+          onToggleWake={toggleWakeWord}
+          onToggleAutoSpeak={() => {
+            const next = !settings.autoSpeak;
+            setSettings((p) => ({ ...p, autoSpeak: next }));
+            if (!next) stopSpeaking();
+          }}
+          onOpenSecondDisplay={
+            typeof window !== "undefined" && !window.jarvisDesktop?.launchScreensaver
+              ? () => void handleCopySecondScreenUrl()
+              : undefined
+          }
+        />
       )}
     </div>
   );

@@ -21,6 +21,9 @@ declare global {
         repoUrl?: string;
       }>;
       restartBridge: () => Promise<{ ok: boolean }>;
+      launchScreensaver?: () => Promise<{ ok: boolean; count: number }>;
+      exitScreensaver?: () => Promise<{ ok: boolean }>;
+      getDisplays?: () => Promise<Array<{ id: number; width: number; height: number; primary: boolean }>>;
     };
   }
 }
