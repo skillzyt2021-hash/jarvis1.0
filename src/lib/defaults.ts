@@ -148,6 +148,7 @@ export const DEFAULT_SETTINGS: JarvisSettings = {
   whisperModel: "base.en",
   wakeSensitivity: 0.5,
   pauseSeconds: 0.6,
+  wakePhrase: "Hey Jarvis",
   wakeReply: "Yes, sir?",
   askFirst: false,
   autoSpeak: true,
@@ -162,6 +163,7 @@ export const DEFAULT_SETTINGS: JarvisSettings = {
   laptopName: "CarlasLaptop",
   city: "Dublin",
   bridgeUrl: "http://127.0.0.1:8765",
+  reasoningMode: "balanced",
 };
 
 export const DEFAULT_HARDWARE: HardwareState = {

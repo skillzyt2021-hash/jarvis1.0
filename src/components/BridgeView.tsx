@@ -45,7 +45,12 @@ export function BridgeView({
 
   const modules = [
     { label: "Piper Voice (en_GB-jarvis-high.onnx)", active: bridge.piperReady },
-    { label: "Groq Brain", active: bridge.groqConfigured },
+    {
+      label: bridge.brainModel
+        ? `Reasoning Brain (${bridge.brainModel.replace(/^groq:|^gemini:/, "")})`
+        : "Groq Free Reasoning Brain",
+      active: bridge.groqConfigured,
+    },
     { label: "Gemini Backup Brain", active: bridge.geminiConfigured },
     { label: "Spotify Premium", active: bridge.spotifyConfigured },
     { label: "Telegram Phone Bot", active: bridge.telegramConfigured },

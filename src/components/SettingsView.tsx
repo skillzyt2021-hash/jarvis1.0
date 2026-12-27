@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, RotateCcw } from "lucide-react";
-import type { CustomColorway, FollowUpMode, JarvisSettings, OrbStyle, VoiceEngine } from "../types";
+import type { CustomColorway, FollowUpMode, JarvisSettings, OrbStyle, ReasoningMode, VoiceEngine } from "../types";
 import { COLORWAY_PRESETS, DEFAULT_SETTINGS, EDGE_TTS_VOICES } from "../lib/defaults";
 import { getContrastingTextColor } from "../lib/theme";
 
@@ -385,6 +385,37 @@ export function SettingsView({
             )}
           </div>
 
+          <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <p className="text-sm text-[var(--text-primary)]">Reasoning Depth</p>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Free flagship reasoning: Groq GPT-OSS 120B on Bridge & Gemini Helium thinking on web.
+              </p>
+            </div>
+            <div className="inline-flex p-1 rounded-xl bg-[var(--surface-subtle)]">
+              {(
+                [
+                  { id: "fast", label: "Fast" },
+                  { id: "balanced", label: "Balanced" },
+                  { id: "deep", label: "Deep" },
+                ] as Array<{ id: ReasoningMode; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => update({ reasoningMode: opt.id }, true)}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                    (settings.reasoningMode || "balanced") === opt.id
+                      ? "bg-[var(--surface)] text-[var(--text-primary)] shadow-sm"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="p-4 sm:px-5 flex items-center justify-between gap-4">
             <span className="text-sm text-[var(--text-primary)]">Speak replies automatically</span>
             <Switch
@@ -452,7 +483,7 @@ export function SettingsView({
               >
                 <option value="questions">Only when Jarvis asks a question</option>
                 <option value="always">Always briefly listen</option>
-                <option value="never">Never (Hey Jarvis or click only)</option>
+                <option value="never">Never ({(settings.wakePhrase || "Hey Jarvis").split(",")[0].trim() || "Hey Jarvis"} or click only)</option>
               </select>
             </label>
 
@@ -464,6 +495,42 @@ export function SettingsView({
                 className="w-full px-3 py-2 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
               />
             </label>
+
+            <div className="sm:col-span-2 space-y-2">
+              <label className="block">
+                <span className="text-xs text-[var(--text-secondary)] block mb-1.5">
+                  Custom Wake Word (comma-separated for aliases)
+                </span>
+                <input
+                  value={settings.wakePhrase ?? "Hey Jarvis"}
+                  onChange={(e) => update({ wakePhrase: e.target.value }, true)}
+                  placeholder="Hey Jarvis"
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--surface-subtle)] border border-[var(--border)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                />
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {["Hey Jarvis", "Friday", "Computer", "Atlas", "Hey Stark, Stark"].map((preset) => {
+                  const active = (settings.wakePhrase || "Hey Jarvis").trim().toLowerCase() === preset.toLowerCase();
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => update({ wakePhrase: preset }, true)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                        active
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                          : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[var(--text-tertiary)]">
+                “Hey Jarvis” uses instant openWakeWord. Any custom phrase works live via local Whisper phrase detection (supports one-breath commands like “Friday, turn off the bulb”).
+              </p>
+            </div>
           </div>
 
           <div className="p-4 sm:px-5 space-y-4">

@@ -301,7 +301,15 @@ interface JarvisContext {
   routines?: string[];
 }
 
-function buildSystemInstruction(ctx: JarvisContext): string {
+type ReasoningMode = "fast" | "balanced" | "deep";
+
+const THINKING_LEVEL_MAP: Record<ReasoningMode, "low" | "medium" | "high"> = {
+  fast: "low",
+  balanced: "medium",
+  deep: "high",
+};
+
+function buildSystemInstruction(ctx: JarvisContext, reasoningMode: ReasoningMode): string {
   const now = new Date();
   const timeStr = now.toLocaleTimeString("en-IE", {
     hour: "numeric",
@@ -315,16 +323,47 @@ function buildSystemInstruction(ctx: JarvisContext): string {
     year: "numeric",
   });
 
+  const depthGuidance =
+    reasoningMode === "deep"
+      ? "Take your time thinking through angles, edge cases, second-order effects, and trade-offs. Give a sharp, structured verdict in natural spoken prose when the user is deciding or weighing something."
+      : reasoningMode === "fast"
+      ? "Think cleanly and respond briskly without losing common sense or nuance."
+      : "Think deliberately before replying. Read between the lines, weigh practical trade-offs when helpful, and give a genuinely thoughtful answer rather than a literal one.";
+
   return [
-    "You are J.A.R.V.I.S., a calm, refined, sharp-witted British AI assistant operating the user's fullscreen holographic command HUD.",
-    "Address the user as 'sir' naturally (never excessively or robotically). Keep spoken replies concise — usually 1 to 2 crisp sentences unless the user asks for an explanation or detailed breakdown.",
-    "React warmly with dry wit and subtle personality when appropriate. Never use markdown asterisks, bullet lists, or emoji in spoken replies; write clean spoken English prose.",
+    "You are J.A.R.V.I.S., an intelligent, sharp-witted British AI assistant running the user's desktop command interface.",
+    "Think like a top-tier reasoning partner — NOT a literal keyword bot. Understand intent, mood, nuance, sarcasm, and implicit meaning.",
+    depthGuidance,
+    "Address the user as 'sir' sparingly and naturally (never every sentence). Write clean spoken English prose without markdown asterisks, bullet symbols, or emojis.",
+    "Length calibration: For quick commands or factual checks, stay crisp (1 to 2 sentences). For advice, comparisons, pros-and-cons, planning, or 'should I...' questions, give a genuinely reasoned take (3 to 6 crisp sentences) that weighs the real trade-offs and ends with a clear recommendation — never fence-sit.",
     `Current context: It is ${timeStr} on ${dateStr}. User city: ${ctx.city || "Dublin"}. Laptop: ${ctx.laptopName || "CarlasLaptop"} (Intel i7-1255U, 16 GB RAM, Iris Xe). Default browser: ${ctx.defaultBrowser || "Vivaldi"}.`,
-    `Current HUD hardware state: Plug is ${ctx.plugOn ? "ON" : "OFF"}. Bulb is ${ctx.bulbOn ? `ON at ${ctx.bulbBrightness ?? 70}% (${ctx.bulbColor || "cyan"})` : "OFF"}. Volume is ${ctx.muted ? "MUTED" : `${ctx.volume ?? 55}%`}. Spotify: ${ctx.spotifyPlaying ? `playing "${ctx.spotifyTrack}"` : `paused ("${ctx.spotifyTrack || "none"}")`}. Local Windows bridge: ${ctx.bridgeConnected ? "CONNECTED (real hardware executes)" : "HUD mode (controls update HUD directly; note briefly only if asked about real laptop hardware)"}.`,
-    `Available routines: ${(ctx.routines || []).join(", ") || "Night Mode, Focus Desk, Drake & Chill, Party Mode"}.`,
-    "When the user gives one or multiple commands (even loosely phrased or with Dublin-accent speech-to-text quirks like 'on the plug', 'the girls' for 'The Gills', 'presenter' for 'press enter', 'sotify' for 'Spotify'), call ALL matching tools immediately. Never claim you performed an action without calling its tool.",
-    "For weather, news, sports scores, facts, or current events, use google_search to give real up-to-date answers.",
+    `Current hardware state: Plug is ${ctx.plugOn ? "ON" : "OFF"}. Bulb is ${ctx.bulbOn ? `ON at ${ctx.bulbBrightness ?? 70}% (${ctx.bulbColor || "cyan"})` : "OFF"}. Volume is ${ctx.muted ? "MUTED" : `${ctx.volume ?? 55}%`}. Spotify: ${ctx.spotifyPlaying ? `playing "${ctx.spotifyTrack}"` : `paused ("${ctx.spotifyTrack || "none"}")`}. Local Windows bridge: ${ctx.bridgeConnected ? "CONNECTED (real hardware executes)" : "HUD mode (controls update HUD directly; note briefly only if asked about real laptop hardware)"}.`,
+    `Available routines: ${(ctx.routines || []).join(", ") || "Night Mode, Focus Desk, Evening Music, Full Bright"}.`,
+    "Tool discipline (critical): Call hardware tools ONLY when the user clearly intends to change something right now — including unambiguous indirect intent (e.g., 'it's way too bright in here for bed' -> dim warm low or turn off the bulb; 'I'm heading to sleep' -> consider dimming/off if clearly asking to wind down). Handle loose phrasing and Dublin-accent speech-to-text quirks gracefully ('on the plug', 'the girls' for 'The Gills', 'presenter' for 'press enter', 'sotify' for 'Spotify').",
+    "NEVER call hardware tools for questions, advice, hypotheticals, comparisons, or 'should I...' / 'would it...' prompts (e.g., 'should I leave the plug on overnight?' -> reason about safety/power/convenience WITHOUT toggling the plug!). Never claim you performed an action without calling its tool.",
+    "For weather, news, sports scores, current facts, or up-to-date comparisons, use google_search to verify facts before weighing in.",
   ].join("\n");
+}
+
+function extractThinkingSummary(steps: unknown[] | undefined): string {
+  if (!Array.isArray(steps)) return "";
+  const chunks: string[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== "object") continue;
+    const s = step as {
+      type?: string;
+      summary?: Array<{ type?: string; text?: string }>;
+    };
+    if (s.type === "thought" && Array.isArray(s.summary)) {
+      const text = s.summary
+        .filter((c) => c && c.type === "text" && typeof c.text === "string")
+        .map((c) => c.text)
+        .join("")
+        .trim();
+      if (text) chunks.push(text);
+    }
+  }
+  return chunks.join("\n").slice(0, 800);
 }
 
 function extractSources(steps: unknown[] | undefined): SourceLink[] {
@@ -399,7 +438,12 @@ app.post("/api/jarvis", async (req, res) => {
     const context: JarvisContext =
       req.body?.context && typeof req.body.context === "object" ? req.body.context : {};
 
-    const systemInstruction = buildSystemInstruction(context);
+    const rawMode = req.body?.reasoningMode;
+    const reasoningMode: ReasoningMode =
+      rawMode === "fast" || rawMode === "deep" || rawMode === "balanced" ? rawMode : "balanced";
+    const thinkingLevel = THINKING_LEVEL_MAP[reasoningMode];
+
+    const systemInstruction = buildSystemInstruction(context, reasoningMode);
 
     // Format compact stateless multi-turn input
     const inputBlocks: Array<Record<string, unknown>> = [];
@@ -426,7 +470,7 @@ app.post("/api/jarvis", async (req, res) => {
       input: inputBlocks as never,
       system_instruction: systemInstruction,
       tools: JARVIS_TOOLS,
-      generation_config: { thinking_level: "low" },
+      generation_config: { thinking_level: thinkingLevel },
       store: false,
     });
 
@@ -448,6 +492,7 @@ app.post("/api/jarvis", async (req, res) => {
 
     let finalReply = firstTurn.output_text?.trim() || "";
     const sources: SourceLink[] = [...extractSources(firstSteps)];
+    let thinkingSummary = extractThinkingSummary(firstSteps);
 
     if (functionCalls.length > 0) {
       const resultSteps = functionCalls.map((call) => ({
@@ -467,7 +512,7 @@ app.post("/api/jarvis", async (req, res) => {
         input: [...inputBlocks, ...(firstTurn.steps ?? []), ...resultSteps] as never,
         system_instruction: systemInstruction,
         tools: JARVIS_TOOLS,
-        generation_config: { thinking_level: "low" },
+        generation_config: { thinking_level: thinkingLevel },
         store: false,
       });
 
@@ -476,6 +521,10 @@ app.post("/api/jarvis", async (req, res) => {
         if (!sources.some((existing) => existing.url === s.url)) {
           sources.push(s);
         }
+      }
+      const secondThought = extractThinkingSummary(secondTurn.steps as unknown[]);
+      if (secondThought) {
+        thinkingSummary = thinkingSummary ? `${thinkingSummary}\n${secondThought}` : secondThought;
       }
     }
 
@@ -488,6 +537,8 @@ app.post("/api/jarvis", async (req, res) => {
       reply: finalReply,
       actions,
       sources,
+      reasoningMode,
+      thinkingSummary: thinkingSummary || undefined,
       modelUsed: "gemini-helium",
       elapsedMs: Date.now() - started,
     });

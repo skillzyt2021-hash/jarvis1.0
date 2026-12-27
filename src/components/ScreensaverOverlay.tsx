@@ -692,7 +692,7 @@ export function ScreensaverOverlay({
             <p>
               {bridge.connected ? `${settings.laptopName} linked` : "Standby display"}
               <span className="mx-2 text-[var(--text-tertiary)]">·</span>
-              {wakeOn ? 'Wake "Hey Jarvis"' : "Wake paused"}
+              {wakeOn ? `Wake "${(settings.wakePhrase || "Hey Jarvis").split(",")[0].trim() || "Hey Jarvis"}"` : "Wake paused"}
             </p>
             <p className="text-[var(--text-tertiary)]">
               Bulb {hardware.bulbOn ? `${hardware.bulbBrightness}%` : "off"} · Plug{" "}

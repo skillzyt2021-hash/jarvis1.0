@@ -43,8 +43,33 @@ export function punctuate(raw: string): { text: string; pressEnter: boolean } {
   return { text: s, pressEnter };
 }
 
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function parseWakePhrases(customPhrase?: string): string[] {
+  const raw = (customPhrase || "").trim();
+  if (!raw) return ["hey jarvis"];
+  const list = raw
+    .split(",")
+    .map((p) => p.trim().toLowerCase().replace(/\s+/g, " "))
+    .filter(Boolean);
+  return list.length > 0 ? list : ["hey jarvis"];
+}
+
+function buildWakePattern(phrase: string): RegExp {
+  if (/^(?:(?:hey|hi|ok|okay|yo)\s+)?jarv(?:is|es|ys|s)?$/i.test(phrase)) {
+    return /\b(?:hey|hay|hi|yo|ok|okay)?\s*jarv(?:is|es|ys|s)?\b[,.!?\s]*(.*)$/i;
+  }
+  const words = phrase.split(/\s+/).map(escapeRegex);
+  if (words.length === 1) {
+    return new RegExp(`\\b(?:hey|hay|hi|yo|ok|okay)?\\s*${words[0]}\\b[,.!?\\s]*(.*)$`, "i");
+  }
+  return new RegExp(`\\b${words.join("\\s+")}\\b[,.!?\\s]*(.*)$`, "i");
+}
+
 // Common Dublin-accent & Whisper STT ghost/typo cleanup
-export function normalizeTranscript(raw: string): string {
+export function normalizeTranscript(raw: string, customPhrase?: string): string {
   let s = raw.trim();
   if (!s) return "";
   s = s
@@ -56,8 +81,17 @@ export function normalizeTranscript(raw: string): string {
     .replace(/\b(i'm on|on) the plug\b/gi, "turn on the plug")
     .replace(/\b(on) the light\b/gi, "turn on the light")
     .replace(/\b(on) the bulb\b/gi, "turn on the bulb")
-    .replace(/\bwhat time is up\b/gi, "what time is it")
-    .replace(/^(hey|hi|ok|okay|yo)\s+jarv(?:is|es|s)?[,.]?\s*/i, "");
+    .replace(/\bwhat time is up\b/gi, "what time is it");
+
+  for (const phrase of parseWakePhrases(customPhrase)) {
+    const words = phrase.split(/\s+/).map(escapeRegex);
+    const prefixRe = /^(?:(?:hey|hi|ok|okay|yo)\s+)?jarv(?:is|es|ys|s)?$/i.test(phrase)
+      ? /^(?:hey|hay|hi|ok|okay|yo)\s+jarv(?:is|es|ys|s)?[,.!?\s]*/i
+      : words.length === 1
+      ? new RegExp(`^(?:(?:hey|hay|hi|ok|okay|yo)\\s+)?${words[0]}[,.!?\\s]*`, "i")
+      : new RegExp(`^${words.join("\\s+")}[,.!?\\s]*`, "i");
+    s = s.replace(prefixRe, "");
+  }
   return s.trim();
 }
 
@@ -82,10 +116,16 @@ export function isGhostTranscript(raw: string): boolean {
   return ghosts.has(cleaned);
 }
 
-export function matchesWakeWord(raw: string): { matched: boolean; remainder: string } {
-  const m = raw.trim().match(/\b(?:hey|hay|hi|yo|ok|okay)?\s*jarv(?:is|es|ys|s)?\b[,.!?\s]*(.*)$/i);
-  if (!m) return { matched: false, remainder: "" };
-  return { matched: true, remainder: (m[1] || "").trim() };
+export function matchesWakeWord(raw: string, customPhrase?: string): { matched: boolean; remainder: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { matched: false, remainder: "" };
+  for (const phrase of parseWakePhrases(customPhrase)) {
+    const m = trimmed.match(buildWakePattern(phrase));
+    if (m) {
+      return { matched: true, remainder: (m[1] || "").trim() };
+    }
+  }
+  return { matched: false, remainder: "" };
 }
 
 export interface FastCommandResult {

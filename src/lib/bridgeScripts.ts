@@ -13,6 +13,9 @@ import type { JarvisSettings } from "../types";
  *  - Zero secrets ever logged or returned over HTTP
  */
 export function generateJarvisUiBridgePy(settings: JarvisSettings): string {
+  const safeWakePhrase = (settings.wakePhrase || "Hey Jarvis")
+    .replace(/[\\"\r\n]/g, "")
+    .trim() || "Hey Jarvis";
   return `#!/usr/bin/env python3
 """
 J.A.R.V.I.S. Desktop UI Bridge
@@ -29,6 +32,8 @@ import os
 import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -64,6 +69,9 @@ STATE = {
     "last_source": "voice",
     "event_seq": 0,
     "trigger_listen": False,
+    "wake_phrase": "${safeWakePhrase}",
+    "reasoning_mode": "${settings.reasoningMode || "balanced"}",
+    "brain_model": "",
 }
 
 
@@ -332,15 +340,20 @@ def safe_status(cfg: dict) -> dict:
         "bulb_ip": cfg.get("bulb_ip", "${settings.bulbIp}"),
         "plug_connected": "plug" in jarvis.devices,
         "bulb_connected": "bulb" in jarvis.devices,
+        "reasoning_mode": snapshot.get("reasoning_mode", "balanced"),
+        "brain_model": snapshot.get("brain_model", ""),
+        "wake_phrase": snapshot.get("wake_phrase", "Hey Jarvis"),
         "settings": {
             "voice": jarvis.VOICE,
             "whisper": jarvis.WHISPER,
             "wake_sensitivity": jarvis.WAKE_SENSITIVITY,
             "pause": jarvis.PAUSE,
             "follow_up": jarvis.FOLLOW_UP,
+            "wake_phrase": snapshot.get("wake_phrase", "Hey Jarvis"),
             "wake_reply": jarvis.WAKE_REPLY,
             "default_browser": jarvis.DEFAULT_BROWSER,
             "ask_first": getattr(screen, "ASK_FIRST", False) if screen else False,
+            "reasoning_mode": snapshot.get("reasoning_mode", "balanced"),
         },
         "recent_logs": logs,
     }
@@ -359,6 +372,241 @@ def quick_local_reply(text: str):
     return None
 
 
+# ── Free Reasoning Engine & Smart Intent Gate ──────────────────────────────
+_REASONING_CUES = re.compile(
+    r"\\b("
+    r"should|would|could|might|why|how|what do you think|do you think|"
+    r"compare|pros and cons|pros|cons|trade.?off|weigh|worth it|worth|"
+    r"better|worse|versus|vs|decide|recommend|suggestion|suggest|advice|"
+    r"opinion|explain|plan|strategy|idea|think about|if i|what if|"
+    r"overnight|leave it on|leave the|too bright|too dark|too loud|"
+    r"too quiet|my eyes|headache|tired|exhausted|sleepy|going to sleep|"
+    r"heading to bed|can't sleep|vibe|mood|cozy|cosy|chill|"
+    r"study|focus|stress|bored|honestly|actually"
+    r")\\b",
+    re.I,
+)
+
+_EXPLICIT_COMMAND_START = re.compile(
+    r"^(turn|switch|flick|put|set|make|dim|brighten|play|pause|resume|skip|next|"
+    r"mute|unmute|lock|shutdown|shut down|cancel shutdown|open|new tab|type|press)\\b",
+    re.I,
+)
+
+_ALLOWED_IMPLICIT_ACTIONS = {
+    "control_plug",
+    "control_bulb",
+    "control_volume",
+    "control_spotify",
+    "open_website",
+}
+
+_GROQ_FREE_REASONING_MODELS = [
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-20b",
+]
+
+
+def is_reasoning_or_nuanced(text: str) -> bool:
+    """Bypass literal regex commands for questions, weighing, advice, or nuanced intent."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if "?" in stripped:
+        return True
+    if _REASONING_CUES.search(stripped):
+        return True
+    words = stripped.split()
+    if len(words) >= 10 and not _EXPLICIT_COMMAND_START.search(stripped):
+        return True
+    return False
+
+
+def _clean_for_voice(text: str) -> str:
+    text = re.sub(r"<think>[\\s\\S]*?</think>", "", text, flags=re.I)
+    text = re.sub(r"\\[\\[ACTION:[\\s\\S]*?\\]\\]", "", text)
+    text = re.sub(r"[*_\`#]+", "", text)
+    text = re.sub(r"^\\s*[-•]\\s+", "", text, flags=re.M)
+    text = re.sub(r"\\s+", " ", text).strip()
+    return text
+
+
+def _extract_implicit_actions(raw_text: str):
+    actions = []
+    for match in re.finditer(r"\\[\\[ACTION:(\\{[\\s\\S]*?\\})\\]\\]", raw_text):
+        try:
+            obj = json.loads(match.group(1))
+            act_type = str(obj.get("type", "")).strip()
+            act_args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+            if act_type in _ALLOWED_IMPLICIT_ACTIONS:
+                actions.append({"type": act_type, "args": act_args})
+        except Exception:
+            continue
+    return actions
+
+
+def _build_reasoning_prompt(reasoning_mode: str) -> str:
+    now_str = time.strftime("%A, %d %B %Y at %I:%M %p")
+    plug_state = "connected" if "plug" in jarvis.devices else "not yet connected"
+    bulb_state = "connected" if "bulb" in jarvis.devices else "not yet connected"
+    try:
+        if "plug" in jarvis.devices:
+            plug_state = "ON" if bool(jarvis.devices["plug"].is_on) else "OFF"
+    except Exception:
+        pass
+    try:
+        if "bulb" in jarvis.devices:
+            bulb_state = "ON" if bool(jarvis.devices["bulb"].is_on) else "OFF"
+    except Exception:
+        pass
+
+    depth = {
+        "fast": "Think clearly and answer briskly while keeping nuance and common sense.",
+        "balanced": "Think carefully about intent, nuance, and practical trade-offs before replying.",
+        "deep": "Reason thoroughly through angles, second-order effects, pros, cons, and edge cases before giving your crisp verdict.",
+    }.get(reasoning_mode, "Think carefully about intent, nuance, and practical trade-offs.")
+
+    return (
+        "You are J.A.R.V.I.S., a sharp, composed, genuinely intelligent British AI assistant "
+        "(think GPT/Claude/Gemini reasoning quality, NOT a literal keyword bot).\\n"
+        f"Current local time: {now_str}. User's Windows laptop: ${settings.laptopName}.\\n"
+        f"Smart home state: Tapo plug is {plug_state}. Tapo bulb is {bulb_state}.\\n"
+        f"{depth}\\n"
+        "Rules:\\n"
+        "- Address the user as 'sir' sparingly and naturally. Never sound robotic or scripted.\\n"
+        "- Write clean spoken English prose (no markdown asterisks, bullet lists, headings, or emojis).\\n"
+        "- For casual chat or simple facts: 1 to 2 crisp sentences. For weighing options, pros/cons, advice, "
+        "comparisons, or 'should I...' questions: 3 to 5 thoughtful sentences that weigh real trade-offs "
+        "and end with a clear recommendation (never fence-sit).\\n"
+        "- Handle implicit intent smartly, e.g. if the user clearly wants to change the room right now "
+        "('it's way too bright for bed', 'put something chill on'), you MAY append ONE tag at the very end:\\n"
+        '  [[ACTION:{"type":"control_bulb","args":{"power":"on","brightness":18,"color":"orange"}}]]\\n'
+        "  Allowed types: control_plug (state: on|off|toggle), control_bulb (power: on|off|toggle, brightness: 5-100, "
+        "color: red|orange|yellow|green|blue|purple|pink|white), control_volume (action: up|down|mute|unmute), "
+        "control_spotify (action: play|pause|resume|next, query), open_website (url).\\n"
+        "- CRITICAL: NEVER emit an [[ACTION:...]] tag for questions, advice, hypotheticals, comparisons, "
+        "or 'should I...' / 'would it...' prompts. Discuss options without toggling hardware."
+    )
+
+
+def _http_post_json(url: str, payload: dict, headers: dict, timeout: int = 28) -> tuple:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        return exc.code, {"error": err_body[:400]}
+
+
+def _call_groq_reasoning(cfg: dict, text: str, reasoning_mode: str):
+    key = (cfg.get("groq_key") or "").strip()
+    if not key:
+        return None, ""
+    system_prompt = _build_reasoning_prompt(reasoning_mode)
+    messages = [{"role": "system", "content": system_prompt}]
+    for item in (jarvis.history or [])[-6:]:
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": text})
+
+    effort = {"fast": "low", "balanced": "medium", "deep": "high"}.get(reasoning_mode, "medium")
+    max_tokens = 320 if reasoning_mode == "fast" else (650 if reasoning_mode == "balanced" else 900)
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "User-Agent": "JarvisDesktopBridge/1.0",
+    }
+
+    for model in _GROQ_FREE_REASONING_MODELS:
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.65,
+            "max_tokens": max_tokens,
+        }
+        if "gpt-oss" in model:
+            payload["reasoning_effort"] = effort
+        status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=28)
+        if status == 400 and "reasoning_effort" in str(data.get("error", "")):
+            payload.pop("reasoning_effort", None)
+            status, data = _http_post_json("https://api.groq.com/openai/v1/chat/completions", payload, headers, timeout=28)
+        if status == 200:
+            choices = data.get("choices") or []
+            if choices:
+                content = str((choices[0].get("message") or {}).get("content") or "").strip()
+                if content:
+                    return content, f"groq:{model}"
+        else:
+            log(f"Groq model {model} returned HTTP {status} — trying fallback...")
+    return None, ""
+
+
+def _call_gemini_free_reasoning(cfg: dict, text: str, reasoning_mode: str):
+    key = (cfg.get("gemini_key") or "").strip()
+    if not key:
+        return None, ""
+    system_prompt = _build_reasoning_prompt(reasoning_mode)
+    contents = []
+    for item in (jarvis.history or [])[-6:]:
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            contents.append({"role": "user" if role == "user" else "model", "parts": [{"text": content}]})
+    contents.append({"role": "user", "parts": [{"text": text}]})
+
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {
+            "temperature": 0.65,
+            "maxOutputTokens": 600 if reasoning_mode != "deep" else 900,
+        },
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+    status, data = _http_post_json(url, payload, {"Content-Type": "application/json"}, timeout=25)
+    if status == 200:
+        cands = data.get("candidates") or []
+        if cands:
+            parts = ((cands[0].get("content") or {}).get("parts")) or []
+            out = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
+            if out:
+                return out, "gemini:gemini-2.5-flash"
+    else:
+        log(f"Gemini free fallback returned HTTP {status}.")
+    return None, ""
+
+
+async def smart_think(cfg: dict, text: str) -> tuple:
+    """Use free flagship reasoning models (Groq -> Gemini free -> local Ollama/jarvis.think)."""
+    with LOCK:
+        reasoning_mode = STATE.get("reasoning_mode", "balanced")
+
+    raw, model_used = await asyncio.to_thread(_call_groq_reasoning, cfg, text, reasoning_mode)
+    if not raw:
+        raw, model_used = await asyncio.to_thread(_call_gemini_free_reasoning, cfg, text, reasoning_mode)
+    if not raw:
+        raw = await jarvis.think(cfg, text)
+        model_used = "jarvis.think"
+
+    with LOCK:
+        STATE["brain_model"] = model_used
+
+    actions = _extract_implicit_actions(raw or "")
+    clean = _clean_for_voice(raw or "")
+    if not clean:
+        clean = "I'm here, sir — could you rephrase that slightly?"
+    return clean, actions, model_used
+
+
 async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source: str = "ui") -> dict:
     started = time.time()
     set_mode("thinking")
@@ -366,11 +614,26 @@ async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source
     try:
         reply = quick_local_reply(text)
         engine = "instant"
+        executed_actions = []
+        model_used = ""
+
+        if reply is None and not is_reasoning_or_nuanced(text):
+            cmd_reply = await jarvis.command(cfg, text)
+            if cmd_reply is not None:
+                reply = cmd_reply
+                engine = "command"
+
         if reply is None:
-            reply = await jarvis.command(cfg, text)
-        if reply is None:
-            reply = await jarvis.think(cfg, text)
-            engine = "smart"
+            reply, implied, model_used = await smart_think(cfg, text)
+            engine = "reasoning"
+            for act in implied:
+                try:
+                    res = await asyncio.to_thread(apply_action_direct, cfg, act["type"], act["args"])
+                    if res.get("ok"):
+                        executed_actions.append(act)
+                except Exception as exc:
+                    log(f"Implicit action skipped ({act['type']}): {exc}")
+
         elapsed_ms = int((time.time() - started) * 1000)
         if not jarvis.history or jarvis.history[-1]["content"] != reply:
             jarvis.history.extend([
@@ -379,12 +642,21 @@ async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source
             ])
             del jarvis.history[:-8]
         seq = record_exchange(text, reply, source=source)
-        log(f"Jarvis [{engine}] ({elapsed_ms}ms): {reply}")
+        tag = f"{engine}:{model_used}" if model_used else engine
+        log(f"Jarvis [{tag}] ({elapsed_ms}ms): {reply}")
         if speak_reply:
             queue_speak(reply)
         else:
             set_mode("standby")
-        return {"ok": True, "reply": reply, "engine": engine, "elapsedMs": elapsed_ms, "event_seq": seq}
+        return {
+            "ok": True,
+            "reply": reply,
+            "engine": engine,
+            "model": model_used,
+            "actions": executed_actions,
+            "elapsedMs": elapsed_ms,
+            "event_seq": seq,
+        }
     except Exception as exc:
         set_mode("standby")
         log(f"Error: {exc}")
@@ -498,6 +770,100 @@ def _jarvis_log_print(*args, **kwargs):
 jarvis.print = _jarvis_log_print
 
 
+# ── Custom Wake Phrase Helpers ──────────────────────────────────────────────
+def _parse_wake_phrases(raw: str) -> list:
+    parts = [re.sub(r"\\s+", " ", p.strip().lower()) for p in (raw or "").split(",")]
+    cleaned = [p for p in parts if p]
+    return cleaned or ["hey jarvis"]
+
+
+def _is_default_wake(raw: str) -> bool:
+    phrases = _parse_wake_phrases(raw)
+    return all(re.fullmatch(r"(?:(?:hey|hi|ok|okay|yo)\\s+)?jarv(?:is|es|ys|s)?", p) for p in phrases)
+
+
+def _match_wake_phrase(said: str, raw_phrases: str) -> tuple:
+    text = (said or "").strip()
+    if not text:
+        return False, ""
+    for phrase in _parse_wake_phrases(raw_phrases):
+        if re.fullmatch(r"(?:(?:hey|hi|ok|okay|yo)\\s+)?jarv(?:is|es|ys|s)?", phrase):
+            pat = r"\\b(?:hey|hay|hi|yo|ok|okay)?\\s*jarv(?:is|es|ys|s)?\\b[,.!?\\s]*(.*)$"
+        else:
+            words = [re.escape(w) for w in phrase.split()]
+            if len(words) == 1:
+                pat = r"\\b(?:hey|hay|hi|yo|ok|okay)?\\s*" + words[0] + r"\\b[,.!?\\s]*(.*)$"
+            else:
+                pat = r"\\b" + r"\\s+".join(words) + r"\\b[,.!?\\s]*(.*)$"
+        m = re.search(pat, text, flags=re.I)
+        if m:
+            return True, (m.group(1) or "").strip()
+    return False, ""
+
+
+def _strip_wake_prefix(said: str, raw_phrases: str) -> str:
+    text = (said or "").strip()
+    for phrase in _parse_wake_phrases(raw_phrases):
+        if re.fullmatch(r"(?:(?:hey|hi|ok|okay|yo)\\s+)?jarv(?:is|es|ys|s)?", phrase):
+            pat = r"^\\W*(?:hey|hay|hi|yo|ok|okay)?\\s*jarv(?:is|es|ys|s)?\\b\\W*"
+        else:
+            words = [re.escape(w) for w in phrase.split()]
+            if len(words) == 1:
+                pat = r"^\\W*(?:hey|hay|hi|yo|ok|okay)?\\s*" + words[0] + r"\\b\\W*"
+            else:
+                pat = r"^\\W*" + r"\\s+".join(words) + r"\\b\\W*"
+        text = re.sub(pat, "", text, flags=re.I).strip()
+    return text
+
+
+def _listen_for_speech_burst(stream, noise: float, expected_phrase: str):
+    """Lightweight VAD buffer for custom wake phrases (exits immediately on UI/wake changes)."""
+    frame_sec = float(jarvis.FRAME) / float(jarvis.RATE)
+    # Lower WAKE_SENSITIVITY => easier to trigger, matching the UI slider semantics
+    mult = max(1.8, 1.8 + jarvis.WAKE_SENSITIVITY * 2.2)
+    threshold = max(noise * mult, 180.0)
+    ring = deque(maxlen=max(3, int(0.35 / frame_sec)))
+    chunks = []
+    speaking = False
+    quiet_s = 0.0
+    speech_s = 0.0
+
+    while True:
+        with LOCK:
+            if (
+                SPEAK_QUEUE
+                or not STATE["wake_enabled"]
+                or STATE["trigger_listen"]
+                or STATE.get("wake_phrase", "Hey Jarvis") != expected_phrase
+            ):
+                return None
+        frame = jarvis.read(stream)
+        vol = jarvis.volume_of(frame)
+        if not speaking:
+            ring.append(frame)
+            if vol >= threshold:
+                speaking = True
+                chunks.extend(list(ring))
+                chunks.append(frame)
+                speech_s = frame_sec
+                quiet_s = 0.0
+        else:
+            chunks.append(frame)
+            if vol >= threshold * 0.72:
+                quiet_s = 0.0
+                speech_s += frame_sec
+            else:
+                quiet_s += frame_sec
+            if quiet_s >= 0.55 or (speech_s + quiet_s) >= 3.6:
+                if speech_s < 0.22:
+                    chunks = []
+                    speaking = False
+                    quiet_s = 0.0
+                    speech_s = 0.0
+                    continue
+                return np.concatenate(chunks)
+
+
 # ── Background Voice & Wake Loop ────────────────────────────────────────────
 def voice_loop(cfg: dict):
     try:
@@ -528,14 +894,16 @@ def voice_loop(cfg: dict):
     else:
         log(f"Note: {jarvis.PIPER_FILE.name} not found — using backup voice ({jarvis.VOICE}).")
 
-    hints = "Jarvis, Vivaldi, Spotify, Tapo"
+    base_hints = "Vivaldi, Spotify, Tapo"
 
     try:
         with sd.InputStream(samplerate=jarvis.RATE, channels=1, dtype="int16", blocksize=jarvis.FRAME) as stream:
             noise = float(np.median([jarvis.volume_of(jarvis.read(stream)) for _ in range(15)]))
             stream.stop()
             jarvis.mic, jarvis.waker = stream, wake
-            log('Wake word active — say "Hey Jarvis" anytime.')
+            with LOCK:
+                init_phrase = STATE.get("wake_phrase", "Hey Jarvis")
+            log(f'Wake word active — say "{init_phrase}" anytime.')
             run_coro(jarvis.speak("Good to see you, sir."))
 
             follow = False
@@ -545,6 +913,7 @@ def voice_loop(cfg: dict):
                     if SPEAK_QUEUE:
                         pending_text = SPEAK_QUEUE.popleft()
                     wake_on = STATE["wake_enabled"]
+                    wake_phrase = STATE.get("wake_phrase", "Hey Jarvis")
                     manual_listen = STATE["trigger_listen"]
                     if manual_listen:
                         STATE["trigger_listen"] = False
@@ -557,48 +926,75 @@ def voice_loop(cfg: dict):
                     time.sleep(0.08)
                     continue
 
+                hints = f"{wake_phrase}, {base_hints}"
+                inline_command = ""
+
                 stream.start()
                 if not follow and not manual_listen:
-                    wake.reset()
                     set_mode("standby")
                     woke = False
-                    while True:
-                        with LOCK:
-                            if SPEAK_QUEUE or not STATE["wake_enabled"] or STATE["trigger_listen"]:
-                                if STATE["trigger_listen"]:
-                                    STATE["trigger_listen"] = False
-                                    woke = True
+                    if _is_default_wake(wake_phrase):
+                        wake.reset()
+                        while True:
+                            with LOCK:
+                                if (
+                                    SPEAK_QUEUE
+                                    or not STATE["wake_enabled"]
+                                    or STATE["trigger_listen"]
+                                    or not _is_default_wake(STATE.get("wake_phrase", "Hey Jarvis"))
+                                ):
+                                    if STATE["trigger_listen"]:
+                                        STATE["trigger_listen"] = False
+                                        woke = True
+                                    break
+                            score = max(wake.predict(jarvis.read(stream)).values())
+                            if score >= jarvis.WAKE_SENSITIVITY:
+                                woke = True
                                 break
-                        score = max(wake.predict(jarvis.read(stream)).values())
-                        if score >= jarvis.WAKE_SENSITIVITY:
-                            woke = True
-                            break
-                    stream.stop()
+                        stream.stop()
+                    else:
+                        burst = _listen_for_speech_burst(stream, noise, wake_phrase)
+                        stream.stop()
+                        if burst is not None:
+                            heard_wake = jarvis.transcribe(cfg, ears, burst, hints)
+                            matched, rem = _match_wake_phrase(heard_wake, wake_phrase)
+                            if matched:
+                                woke = True
+                                inline_command = rem
+                        if not woke:
+                            continue
+
                     if not woke:
                         continue
-                    set_mode("speaking")
-                    run_coro(jarvis.speak(jarvis.WAKE_REPLY))
-                    stream.start()
+                    if not inline_command:
+                        set_mode("speaking")
+                        run_coro(jarvis.speak(jarvis.WAKE_REPLY))
+                        stream.start()
                 elif manual_listen:
                     stream.stop()
                     set_mode("speaking")
                     run_coro(jarvis.speak(jarvis.WAKE_REPLY))
                     stream.start()
 
-                set_mode("listening")
-                audio = jarvis.record(stream, noise)
-                stream.stop()
+                if inline_command:
+                    said = inline_command
+                    hear_s = 0.0
+                else:
+                    set_mode("listening")
+                    audio = jarvis.record(stream, noise)
+                    stream.stop()
 
-                if audio is None:
-                    follow = False
-                    set_mode("standby")
-                    continue
+                    if audio is None:
+                        follow = False
+                        set_mode("standby")
+                        continue
 
-                set_mode("thinking")
-                t_hear = time.time()
-                said = jarvis.transcribe(cfg, ears, audio, hints)
-                hear_s = time.time() - t_hear
-                said = re.sub(r"^\\W*(hey |hi )?jarvis\\b\\W*", "", said, flags=re.I).strip()
+                    set_mode("thinking")
+                    t_hear = time.time()
+                    said = jarvis.transcribe(cfg, ears, audio, hints)
+                    hear_s = time.time() - t_hear
+
+                said = _strip_wake_prefix(said, wake_phrase)
                 if said.lower().strip(" .!?") in ("", "you", "bye"):
                     follow = False
                     set_mode("standby")
@@ -713,12 +1109,21 @@ def make_handler(cfg: dict):
                     jarvis.PAUSE = float(data["pause"])
                 if "follow_up" in data:
                     jarvis.FOLLOW_UP = str(data["follow_up"])
+                if "wake_phrase" in data:
+                    phrase = str(data["wake_phrase"]).strip()[:80] or "Hey Jarvis"
+                    with LOCK:
+                        STATE["wake_phrase"] = phrase
+                    mode_note = "openWakeWord" if _is_default_wake(phrase) else "Whisper phrase detection"
+                    log(f'Wake word set to "{phrase}" ({mode_note}).')
                 if "wake_reply" in data:
                     jarvis.WAKE_REPLY = str(data["wake_reply"])
                 if "default_browser" in data:
                     jarvis.DEFAULT_BROWSER = str(data["default_browser"]).lower()
                 if "ask_first" in data and screen:
                     screen.ASK_FIRST = bool(data["ask_first"])
+                if "reasoning_mode" in data and str(data["reasoning_mode"]) in ("fast", "balanced", "deep"):
+                    with LOCK:
+                        STATE["reasoning_mode"] = str(data["reasoning_mode"])
                 log("Updated live Jarvis settings from desktop UI.")
                 self._json(200, safe_status(cfg))
                 return

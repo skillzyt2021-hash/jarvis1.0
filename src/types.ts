@@ -14,6 +14,8 @@ export type FollowUpMode = "questions" | "always" | "never";
 
 export type VoiceEngine = "piper" | "neural" | "browser";
 
+export type ReasoningMode = "fast" | "balanced" | "deep";
+
 export interface CustomColorway {
   bg: string;
   primary: string;
@@ -47,6 +49,7 @@ export interface LogEntry {
   engine?: "instant" | "gemini" | "bridge";
   actions?: HudAction[];
   sources?: GroundingSource[];
+  thinkingSummary?: string;
   error?: boolean;
 }
 
@@ -95,6 +98,7 @@ export interface JarvisSettings {
   whisperModel: "base.en" | "small.en";
   wakeSensitivity: number;
   pauseSeconds: number;
+  wakePhrase?: string;
   wakeReply: string;
   askFirst: boolean;
   autoSpeak: boolean;
@@ -109,6 +113,7 @@ export interface JarvisSettings {
   laptopName: string;
   city: string;
   bridgeUrl: string;
+  reasoningMode?: ReasoningMode;
 }
 
 export interface HardwareState {
@@ -136,6 +141,7 @@ export interface BridgeStatus {
   message: string;
   mode?: OrbMode;
   wakeEnabled?: boolean;
+  wakePhrase?: string;
   lastUser?: string;
   lastReply?: string;
   lastEventSeq?: number;
@@ -148,6 +154,8 @@ export interface BridgeStatus {
   bulbConnected?: boolean;
   plugIp?: string;
   bulbIp?: string;
+  reasoningMode?: ReasoningMode;
+  brainModel?: string;
   recentLogs?: string[];
   laptop?: string;
 }

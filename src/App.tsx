@@ -573,9 +573,11 @@ export default function App() {
     if (patch.wakeSensitivity !== undefined) payload.wake_sensitivity = patch.wakeSensitivity;
     if (patch.pauseSeconds !== undefined) payload.pause = patch.pauseSeconds;
     if (patch.followUpMode !== undefined) payload.follow_up = patch.followUpMode;
+    if (patch.wakePhrase !== undefined) payload.wake_phrase = patch.wakePhrase;
     if (patch.wakeReply !== undefined) payload.wake_reply = patch.wakeReply;
     if (patch.defaultBrowser !== undefined) payload.default_browser = patch.defaultBrowser;
     if (patch.askFirst !== undefined) payload.ask_first = patch.askFirst;
+    if (patch.reasoningMode !== undefined) payload.reasoning_mode = patch.reasoningMode;
     if (Object.keys(payload).length === 0) return;
     try {
       await fetch(`${base}/settings`, {
@@ -829,7 +831,7 @@ export default function App() {
       setInterimText("");
       appendLog({ role: "user", text });
 
-      const cleaned = normalizeTranscript(text);
+      const cleaned = normalizeTranscript(text, settingsRef.current.wakePhrase);
       if (!cleaned) return;
 
       // 1. If connected to real jarvis_ui_bridge.py, run directly on the user's actual jarvis.py!
@@ -847,6 +849,9 @@ export default function App() {
           const data = (await resp.json()) as {
             ok?: boolean;
             reply?: string;
+            engine?: string;
+            model?: string;
+            actions?: HudAction[];
             elapsedMs?: number;
             event_seq?: number;
             error?: string;
@@ -863,18 +868,27 @@ export default function App() {
             text: reply,
             elapsedMs: data.elapsedMs ?? Math.round(performance.now() - started),
             engine: "bridge",
+            actions: data.actions,
           });
-          // Sync local UI tile state too when command matches fast parser
-          const fastMirror = tryFastCommand(cleaned, settingsRef.current, hardwareRef.current, routinesRef.current);
-          if (fastMirror) {
-            fastMirror.actions.forEach((act) => {
-              if (act.type === "control_plug" || act.type === "control_bulb" || act.type === "control_volume" || act.type === "control_spotify") {
-                const savedConnected = bridgeRef.current.connected;
-                bridgeRef.current = { ...bridgeRef.current, connected: false };
-                executeAction(act);
-                bridgeRef.current = { ...bridgeRef.current, connected: savedConnected };
-              }
-            });
+          // Mirror real hardware actions executed by the bridge onto local UI tiles
+          const mirrorLocalAction = (act: HudAction) => {
+            if (
+              act.type === "control_plug" ||
+              act.type === "control_bulb" ||
+              act.type === "control_volume" ||
+              act.type === "control_spotify"
+            ) {
+              const savedConnected = bridgeRef.current.connected;
+              bridgeRef.current = { ...bridgeRef.current, connected: false };
+              executeAction(act);
+              bridgeRef.current = { ...bridgeRef.current, connected: savedConnected };
+            }
+          };
+          if (Array.isArray(data.actions) && data.actions.length > 0) {
+            data.actions.forEach(mirrorLocalAction);
+          } else if (data.engine !== "reasoning") {
+            const fastMirror = tryFastCommand(cleaned, settingsRef.current, hardwareRef.current, routinesRef.current);
+            if (fastMirror) fastMirror.actions.forEach(mirrorLocalAction);
           }
           if (!useBridgePiper) {
             void speak(reply, { allowFollowUp: true });
@@ -919,6 +933,7 @@ export default function App() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             message: text,
+            reasoningMode: s.reasoningMode || "balanced",
             history: logsRef.current
               .filter((l) => l.role === "user" || l.role === "jarvis")
               .slice(-6)
@@ -945,6 +960,7 @@ export default function App() {
           reply?: string;
           actions?: HudAction[];
           sources?: GroundingSource[];
+          thinkingSummary?: string;
           elapsedMs?: number;
           error?: string;
         };
@@ -961,6 +977,7 @@ export default function App() {
           engine: "gemini",
           actions,
           sources: data.sources,
+          thinkingSummary: data.thinkingSummary,
         });
         const playingMusic = actions.some(
           (a) => a.type === "control_spotify" && a.args.action === "play"
@@ -1072,7 +1089,7 @@ export default function App() {
       if (Date.now() - lastWakeCmdAtRef.current < 1800) return;
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const res = ev.results[i];
-        const hit = matchesWakeWord(res[0].transcript);
+        const hit = matchesWakeWord(res[0].transcript, settingsRef.current.wakePhrase);
         if (hit.matched) {
           stopSpeaking();
           if (hit.remainder && res.isFinal && !isGhostTranscript(hit.remainder)) {
@@ -1152,6 +1169,7 @@ export default function App() {
           laptop?: string;
           mode?: OrbMode;
           wake_enabled?: boolean;
+          wake_phrase?: string;
           last_user?: string;
           last_reply?: string;
           last_source?: "voice" | "ui";
@@ -1165,6 +1183,8 @@ export default function App() {
           bulb_connected?: boolean;
           plug_ip?: string;
           bulb_ip?: string;
+          reasoning_mode?: "fast" | "balanced" | "deep";
+          brain_model?: string;
           recent_logs?: string[];
         };
         if (!active) return;
@@ -1177,12 +1197,15 @@ export default function App() {
           !prev.connected ||
           prev.mode !== d.mode ||
           prev.wakeEnabled !== d.wake_enabled ||
+          prev.wakePhrase !== d.wake_phrase ||
           prev.lastEventSeq !== d.event_seq ||
           prev.piperReady !== d.piper_ready ||
           prev.plugConnected !== d.plug_connected ||
           prev.bulbConnected !== d.bulb_connected ||
           prev.plugIp !== d.plug_ip ||
           prev.bulbIp !== d.bulb_ip ||
+          prev.reasoningMode !== d.reasoning_mode ||
+          prev.brainModel !== d.brain_model ||
           prev.recentLogs?.length !== nextLogs.length ||
           prevLastLog !== lastLog;
 
@@ -1192,6 +1215,7 @@ export default function App() {
             laptop: d.laptop || settingsRef.current.laptopName,
             mode: d.mode,
             wakeEnabled: d.wake_enabled,
+            wakePhrase: d.wake_phrase,
             lastUser: d.last_user,
             lastReply: d.last_reply,
             lastEventSeq: d.event_seq,
@@ -1204,6 +1228,8 @@ export default function App() {
             bulbConnected: d.bulb_connected,
             plugIp: d.plug_ip,
             bulbIp: d.bulb_ip,
+            reasoningMode: d.reasoning_mode,
+            brainModel: d.brain_model,
             recentLogs: nextLogs,
             message: `Linked to ${d.laptop || settingsRef.current.laptopName}${d.piper_ready ? " · Piper voice ready" : ""}`,
           });
@@ -1742,8 +1768,8 @@ export default function App() {
                   <button
                     type="button"
                     onClick={toggleWakeWord}
-                    title="Toggle Hey Jarvis wake word"
-                    aria-label="Toggle Hey Jarvis wake word"
+                    title={`Toggle "${settings.wakePhrase || "Hey Jarvis"}" wake word`}
+                    aria-label={`Toggle ${settings.wakePhrase || "Hey Jarvis"} wake word`}
                     className="h-9 px-2.5 rounded-xl inline-flex items-center gap-1.5 text-xs transition cursor-pointer whitespace-nowrap shrink-0"
                     style={{
                       color: (
