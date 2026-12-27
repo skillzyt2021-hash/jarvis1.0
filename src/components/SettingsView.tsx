@@ -36,8 +36,8 @@ interface SettingsViewProps {
 }
 
 const ORB_STYLES: Array<{ id: OrbStyle; label: string }> = [
-  { id: "classic", label: "Classic" },
-  { id: "glass", label: "Glass" },
+  { id: "reactor", label: "Reactor" },
+  { id: "liquid", label: "Liquid" },
   { id: "halo", label: "Halo" },
 ];
 
@@ -235,36 +235,72 @@ export function SettingsView({
 
               <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <p className="text-sm font-medium text-[var(--text-primary)]">Orb Style</p>
-                  <p className="text-xs text-[var(--text-secondary)]">Switch between classic orbital rings, pure glass, or a minimal halo.</p>
+                  <p className="text-sm font-medium text-[var(--text-primary)]">Home Layout</p>
+                  <p className="text-xs text-[var(--text-secondary)]">Choose the clean animated Focus screen or the full glass Command Deck.</p>
                 </div>
                 <div className="inline-flex p-1 rounded-xl bg-[var(--surface-subtle)]">
-                  {ORB_STYLES.map((st) => (
+                  {(
+                    [
+                      { id: "focus", label: "Focus Orb" },
+                      { id: "deck", label: "Command Deck" },
+                    ] as const
+                  ).map((opt) => (
                     <button
-                      key={st.id}
+                      key={opt.id}
                       type="button"
-                      onClick={() => update({ orbStyle: st.id })}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                        (settings.orbStyle || "classic") === st.id
+                      onClick={() => update({ homeLayout: opt.id })}
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                        (settings.homeLayout || "focus") === opt.id
                           ? "bg-[var(--surface)] text-[var(--text-primary)] shadow-sm"
                           : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      {st.label}
+                      {opt.label}
                     </button>
                   ))}
                 </div>
               </div>
 
+              <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-[var(--text-primary)]">Orb Style</p>
+                  <p className="text-xs text-[var(--text-secondary)]">Switch between orbital fusion reactor, liquid-glass sphere, or minimal halo.</p>
+                </div>
+                <div className="inline-flex p-1 rounded-xl bg-[var(--surface-subtle)]">
+                  {ORB_STYLES.map((st) => {
+                    const current =
+                      settings.orbStyle === "classic"
+                        ? "reactor"
+                        : settings.orbStyle === "glass"
+                        ? "liquid"
+                        : settings.orbStyle || "reactor";
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => update({ orbStyle: st.id })}
+                        className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                          current === st.id
+                            ? "bg-[var(--surface)] text-[var(--text-primary)] shadow-sm"
+                            : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="p-4 sm:px-5 flex items-center justify-between gap-4">
                 <div>
-                  <p className="text-sm font-medium text-[var(--text-primary)]">Auto-hide bars</p>
-                  <p className="text-xs text-[var(--text-secondary)]">Show only the orb until you move near the edges or press /.</p>
+                  <p className="text-sm font-medium text-[var(--text-primary)]">Auto-hide bars on Focus</p>
+                  <p className="text-xs text-[var(--text-secondary)]">Fade away top & bottom bars until you hover near the edges or press /.</p>
                 </div>
                 <Switch
-                  checked={settings.autoHideChrome ?? true}
+                  checked={settings.autoHideChrome ?? false}
                   onChange={(v) => update({ autoHideChrome: v })}
-                  label="Auto-hide bars"
+                  label="Auto-hide bars on Focus"
                 />
               </div>
 

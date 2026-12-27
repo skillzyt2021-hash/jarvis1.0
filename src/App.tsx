@@ -45,6 +45,7 @@ import {
 import { playSfx } from "./lib/sfx";
 import { applyCustomColorway, getContrastingTextColor } from "./lib/theme";
 import { VoiceOrb } from "./components/VoiceOrb";
+import { CommandDeck } from "./components/CommandDeck";
 import { HomeView } from "./components/HomeView";
 import { RoutinesView } from "./components/RoutinesView";
 import { BridgeView } from "./components/BridgeView";
@@ -164,6 +165,7 @@ export default function App() {
     connected: false,
     message: "",
   });
+  const [scanningTapo, setScanningTapo] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Audio refs for reactive orb
@@ -1150,6 +1152,8 @@ export default function App() {
           telegram_configured?: boolean;
           plug_connected?: boolean;
           bulb_connected?: boolean;
+          plug_ip?: string;
+          bulb_ip?: string;
           recent_logs?: string[];
         };
         if (!active) return;
@@ -1166,6 +1170,8 @@ export default function App() {
           prev.piperReady !== d.piper_ready ||
           prev.plugConnected !== d.plug_connected ||
           prev.bulbConnected !== d.bulb_connected ||
+          prev.plugIp !== d.plug_ip ||
+          prev.bulbIp !== d.bulb_ip ||
           prev.recentLogs?.length !== nextLogs.length ||
           prevLastLog !== lastLog;
 
@@ -1185,9 +1191,21 @@ export default function App() {
             telegramConfigured: d.telegram_configured,
             plugConnected: d.plug_connected,
             bulbConnected: d.bulb_connected,
+            plugIp: d.plug_ip,
+            bulbIp: d.bulb_ip,
             recentLogs: nextLogs,
             message: `Linked to ${d.laptop || settingsRef.current.laptopName}${d.piper_ready ? " · Piper voice ready" : ""}`,
           });
+          if (
+            (d.plug_ip && d.plug_ip !== settingsRef.current.plugIp) ||
+            (d.bulb_ip && d.bulb_ip !== settingsRef.current.bulbIp)
+          ) {
+            setSettings((s) => ({
+              ...s,
+              plugIp: d.plug_ip || s.plugIp,
+              bulbIp: d.bulb_ip || s.bulbIp,
+            }));
+          }
         }
 
         // Mirror live Python wake-word orb state
@@ -1283,6 +1301,53 @@ export default function App() {
     }
   };
 
+  const handleRediscoverTapo = async () => {
+    if (!bridgeRef.current.connected || scanningTapo) return;
+    setScanningTapo(true);
+    setActiveReply("Scanning local Wi-Fi for Tapo devices…");
+    try {
+      const base = settingsRef.current.bridgeUrl.replace(/\/+$/, "");
+      const resp = await fetch(`${base}/tapo/rediscover`, { method: "POST" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const d = (await resp.json()) as {
+        plug_ip?: string;
+        bulb_ip?: string;
+        plug_connected?: boolean;
+        bulb_connected?: boolean;
+        discovered?: Record<string, string>;
+        recent_logs?: string[];
+      };
+      setSettings((p) => ({
+        ...p,
+        plugIp: d.plug_ip || p.plugIp,
+        bulbIp: d.bulb_ip || p.bulbIp,
+      }));
+      setBridge((p) => ({
+        ...p,
+        plugIp: d.plug_ip || p.plugIp,
+        bulbIp: d.bulb_ip || p.bulbIp,
+        plugConnected: d.plug_connected ?? p.plugConnected,
+        bulbConnected: d.bulb_connected ?? p.bulbConnected,
+        recentLogs: d.recent_logs || p.recentLogs,
+      }));
+      const count = Object.keys(d.discovered || {}).length;
+      const msg =
+        count > 0
+          ? `Found ${count} Tapo device${count === 1 ? "" : "s"} and updated config.json.`
+          : "Scan complete. Check the Bridge Log if a device didn't reply.";
+      setActiveReply(msg);
+      appendLog({ role: "jarvis", text: msg, engine: "bridge" });
+      playSfx("confirm", settingsRef.current.sfxEnabled);
+    } catch {
+      const msg = "Could not scan Tapo devices. Restart the Bridge with the latest jarvis_ui_bridge.py.";
+      setActiveReply(msg);
+      appendLog({ role: "system", text: msg, error: true });
+      playSfx("error", settingsRef.current.sfxEnabled);
+    } finally {
+      setScanningTapo(false);
+    }
+  };
+
   const toggleFullscreen = async () => {
     try {
       if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
@@ -1349,16 +1414,18 @@ export default function App() {
   };
 
   const navItems: Array<{ id: AppView; label: string }> = [
-    { id: "assistant", label: "Orb" },
-    { id: "home", label: "Home" },
+    { id: "assistant", label: "Home" },
+    { id: "home", label: "Devices" },
     { id: "routines", label: "Routines" },
     { id: "bridge", label: "Bridge" },
     { id: "settings", label: "Settings" },
   ];
 
+  const homeLayout = settings.homeLayout || "focus";
   const colors = settings.customColors || DEFAULT_SETTINGS.customColors;
   const accentFg = getContrastingTextColor(colors.primary);
-  const autoHideActive = view === "assistant" && (settings.autoHideChrome ?? true);
+  const autoHideActive =
+    view === "assistant" && homeLayout === "focus" && (settings.autoHideChrome ?? false);
   const showTopBar = !autoHideActive || topReveal || drawerOpen || transcriptOpen;
   const showBottomBar =
     !autoHideActive || bottomReveal || inputFocused || Boolean(inputText.trim()) || mode === "listening";
@@ -1367,6 +1434,11 @@ export default function App() {
     hour: "numeric",
     minute: "2-digit",
     hour12: settings.timeFormat === "12h",
+  });
+  const dateFormatted = now.toLocaleDateString("en-IE", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
   });
 
   const handleStageMouseMove = (ev: React.MouseEvent<HTMLDivElement>) => {
@@ -1389,24 +1461,30 @@ export default function App() {
       }}
       className="h-[100dvh] w-full flex flex-col overflow-hidden bg-[var(--app-bg)] text-[var(--text-primary)] relative transition-colors duration-300"
     >
-      {/* Floating Minimalist Auto-Hide Top Bar */}
+      {/* Drifting ambient color field for depth across Focus & Deck */}
+      <div className="ambient-field" aria-hidden="true">
+        <div className="ambient-orb-a" />
+        <div className="ambient-orb-b" />
+      </div>
+
+      {/* Clean 3-Zone Header */}
       <header
         onMouseEnter={() => setTopReveal(true)}
-        className={`fixed top-0 left-0 right-0 z-40 h-14 px-5 sm:px-8 flex items-center justify-between gap-6 transition-all duration-300 ${
-          view === "assistant"
-            ? "bg-gradient-to-b from-[var(--app-bg)]/90 to-transparent"
-            : "bg-[var(--app-bg)]/85 backdrop-blur-xl border-b border-[var(--border)]"
+        className={`fixed top-0 left-0 right-0 z-40 h-14 px-5 sm:px-8 flex items-center justify-between gap-8 transition-all duration-300 ${
+          view === "assistant" && homeLayout === "focus"
+            ? "bg-gradient-to-b from-[var(--app-bg)]/80 to-transparent"
+            : "bg-[var(--app-bg)]/75 backdrop-blur-2xl border-b border-[var(--border)]"
         } ${
           showTopBar
             ? "opacity-100 translate-y-0 pointer-events-auto"
             : "opacity-0 -translate-y-2 pointer-events-none"
         }`}
       >
-        {/* Brand */}
+        {/* Zone 1: Brand wordmark */}
         <button
           type="button"
           onClick={() => setView("assistant")}
-          className="text-sm font-semibold tracking-[0.16em] uppercase text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
+          className="font-display text-sm font-semibold tracking-[0.2em] uppercase text-[var(--text-primary)] whitespace-nowrap shrink-0 cursor-pointer"
         >
           Jarvis
         </button>
@@ -1495,29 +1573,63 @@ export default function App() {
 
       {/* Main Content Stage */}
       <main
-        className={`flex-1 min-h-0 overflow-hidden relative ${
-          view === "assistant" ? "pt-0" : "pt-14"
+        className={`flex-1 min-h-0 overflow-hidden relative z-10 flex flex-col ${
+          view === "assistant" && homeLayout === "focus" ? "pt-0" : "pt-14"
         }`}
       >
-        {view === "assistant" && (
+        {view === "assistant" && homeLayout === "focus" && (
           <div className="h-full w-full flex flex-col items-center justify-center px-6 relative select-none">
-            {/* Pure Classic Minimalist J.A.R.V.I.S. Orb Centerpiece */}
-            <div className="w-[290px] h-[290px] sm:w-[360px] sm:h-[360px] lg:w-[410px] lg:h-[410px] flex items-center justify-center">
+            {/* Subtle Workspace Mode Switcher (Focus Orb vs Command Deck) */}
+            <div className="fixed top-16 left-1/2 -translate-x-1/2 z-20 inline-flex items-center p-1 rounded-xl bg-[var(--surface)]/70 border border-[var(--border)] backdrop-blur-xl">
+              {(
+                [
+                  { id: "focus", label: "Focus" },
+                  { id: "deck", label: "Deck" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setSettings((p) => ({ ...p, homeLayout: opt.id }))}
+                  className={`px-3.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap ${
+                    homeLayout === opt.id
+                      ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Ambient Time & Date */}
+            <div className="text-center mb-2">
+              <p className="font-display text-4xl sm:text-5xl font-medium tracking-tight font-mono-num text-[var(--text-primary)]/90 leading-none">
+                {timeFormatted}
+              </p>
+              <p className="text-xs sm:text-sm text-[var(--text-tertiary)] mt-1.5 tracking-wide">
+                {dateFormatted} · {settings.city}
+              </p>
+            </div>
+
+            {/* Living Interactive Animated Orb Centerpiece */}
+            <div className="w-[290px] h-[290px] sm:w-[370px] sm:h-[370px] lg:w-[440px] lg:h-[440px] flex items-center justify-center">
               <VoiceOrb
                 mode={mode}
                 colors={colors}
-                orbStyle={settings.orbStyle || "classic"}
+                orbStyle={settings.orbStyle || "reactor"}
                 audioLevelRef={audioLevelRef}
                 freqDataRef={freqDataRef}
                 countdownSec={shutdownCountdown}
+                maxSize={440}
                 onClick={handleOrbClick}
               />
             </div>
 
-            {/* Whisper-Quiet Single-Line Response */}
-            <div className="mt-4 max-w-lg text-center min-h-[56px] flex flex-col items-center justify-start gap-1.5">
+            {/* Quiet Live Status & Reply */}
+            <div className="mt-1 max-w-xl text-center min-h-[58px] flex flex-col items-center justify-start gap-1">
               {(interimText || mode !== "standby" || shutdownCountdown !== null) && (
-                <p className="text-xs tracking-wide text-[var(--text-tertiary)]">
+                <p className="text-xs tracking-wide text-[var(--accent)]">
                   {interimText
                     ? `“${interimText}”`
                     : mode === "listening"
@@ -1531,15 +1643,15 @@ export default function App() {
                     : ""}
                 </p>
               )}
-              <p className="text-[15px] sm:text-base font-normal tracking-[0.01em] text-[var(--text-secondary)] leading-relaxed line-clamp-2">
+              <p className="font-display text-base sm:text-lg font-normal text-[var(--text-secondary)] leading-relaxed line-clamp-2">
                 {activeReply}
               </p>
             </div>
 
-            {/* Auto-Hide Floating Command Bar */}
+            {/* Sleek Glass Floating Command Bar */}
             <div
               onMouseEnter={() => setBottomReveal(true)}
-              className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2.5rem)] max-w-lg transition-all duration-300 ${
+              className={`fixed bottom-6 left-1/2 -translate-x-1/2 z-30 w-[calc(100%-2.5rem)] max-w-xl transition-all duration-300 ${
                 showBottomBar
                   ? "opacity-100 translate-y-0 pointer-events-auto"
                   : "opacity-0 translate-y-2 pointer-events-none"
@@ -1550,13 +1662,13 @@ export default function App() {
                   e.preventDefault();
                   void handleCommand(inputText);
                 }}
-                className="apple-float rounded-full flex items-center gap-2 p-1.5 pl-2"
+                className="apple-float rounded-2xl flex items-center gap-2 p-1.5 pl-2"
               >
                 <button
                   type="button"
                   onClick={handleOrbClick}
                   aria-label={mode === "listening" ? "Stop listening" : "Push to talk"}
-                  className="w-9 h-9 rounded-full flex items-center justify-center transition cursor-pointer shrink-0"
+                  className="w-9 h-9 rounded-xl flex items-center justify-center transition cursor-pointer shrink-0"
                   style={{
                     background:
                       mode === "listening" ? "rgba(244, 63, 94, 0.16)" : "var(--surface-subtle)",
@@ -1572,7 +1684,7 @@ export default function App() {
                     onClick={toggleWakeWord}
                     title="Toggle Hey Jarvis wake word"
                     aria-label="Toggle Hey Jarvis wake word"
-                    className="h-9 px-2.5 rounded-full inline-flex items-center gap-1.5 text-xs transition cursor-pointer whitespace-nowrap shrink-0"
+                    className="h-9 px-2.5 rounded-xl inline-flex items-center gap-1.5 text-xs transition cursor-pointer whitespace-nowrap shrink-0"
                     style={{
                       color: (
                         bridge.connected ? bridge.wakeEnabled ?? true : settings.wakeWordEnabled
@@ -1604,7 +1716,7 @@ export default function App() {
                     type="button"
                     onClick={interruptAll}
                     aria-label="Stop"
-                    className="w-9 h-9 rounded-full flex items-center justify-center bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 transition cursor-pointer shrink-0"
+                    className="w-9 h-9 rounded-xl flex items-center justify-center bg-rose-500/15 text-rose-500 hover:bg-rose-500/25 transition cursor-pointer shrink-0"
                   >
                     <Square className="w-3.5 h-3.5" />
                   </button>
@@ -1613,13 +1725,130 @@ export default function App() {
                     type="submit"
                     disabled={!inputText.trim() || mode === "thinking"}
                     aria-label="Send"
-                    className="w-9 h-9 rounded-full flex items-center justify-center disabled:opacity-25 transition hover:brightness-110 cursor-pointer shrink-0"
+                    className="w-9 h-9 rounded-xl flex items-center justify-center disabled:opacity-25 transition hover:brightness-110 cursor-pointer shrink-0"
                     style={{ background: "var(--accent)", color: accentFg }}
                   >
                     <ArrowUp className="w-4 h-4" />
                   </button>
                 )}
               </form>
+            </div>
+          </div>
+        )}
+
+        {view === "assistant" && homeLayout === "deck" && (
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="px-4 sm:px-8 pt-4 flex items-center justify-between gap-4 shrink-0">
+              <div className="inline-flex items-center p-1 rounded-xl bg-[var(--surface)]/75 border border-[var(--border)] backdrop-blur-xl">
+                {(
+                  [
+                    { id: "focus", label: "Focus" },
+                    { id: "deck", label: "Deck" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSettings((p) => ({ ...p, homeLayout: opt.id }))}
+                    className={`px-3.5 py-1 rounded-lg text-xs font-medium transition cursor-pointer whitespace-nowrap ${
+                      homeLayout === opt.id
+                        ? "bg-[var(--surface-hover)] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="hidden sm:block text-xs text-[var(--text-tertiary)] font-mono-num">
+                {bridge.connected ? `${settings.laptopName} connected` : "Local preview"}
+              </p>
+            </div>
+
+            <div className="flex-1 min-h-0">
+              <CommandDeck
+                mode={mode}
+                colors={colors}
+                settings={settings}
+                hardware={hardware}
+                bridge={bridge}
+                routines={routines}
+                runningRoutineId={runningRoutineId}
+                activeReply={activeReply}
+                interimText={interimText}
+                inputText={inputText}
+                timeFormatted={timeFormatted}
+                dateFormatted={dateFormatted}
+                shutdownCountdown={shutdownCountdown}
+                speechSupported={speechSupported}
+                audioLevelRef={audioLevelRef}
+                freqDataRef={freqDataRef}
+                scanningTapo={scanningTapo}
+                onInputChange={setInputText}
+                onSubmitCommand={(text) => void handleCommand(text)}
+                onOrbClick={handleOrbClick}
+                onInterrupt={interruptAll}
+                onToggleWake={toggleWakeWord}
+                onTogglePlug={() => executeAction({ type: "control_plug", args: { state: "toggle" } })}
+                onToggleBulb={() => executeAction({ type: "control_bulb", args: { power: "toggle" } })}
+                onBulbBrightness={(v) =>
+                  executeAction({ type: "control_bulb", args: { power: "on", brightness: v } })
+                }
+                onBulbColor={(hex, name) => {
+                  setHardware((p) => ({ ...p, bulbOn: true, bulbColor: hex, bulbColorName: name }));
+                  void forwardToBridge({
+                    type: "control_bulb",
+                    args: { power: "on", color: name.toLowerCase() },
+                  });
+                  playSfx("toggle", settings.sfxEnabled);
+                }}
+                onRediscoverTapo={() => void handleRediscoverTapo()}
+                onVolumeChange={(v) =>
+                  executeAction({ type: "control_volume", args: { action: "set", level: v } })
+                }
+                onToggleMute={() =>
+                  executeAction({
+                    type: "control_volume",
+                    args: { action: hardware.muted ? "unmute" : "mute" },
+                  })
+                }
+                onSpotifyToggle={() =>
+                  executeAction({
+                    type: "control_spotify",
+                    args: { action: hardware.spotifyPlaying ? "pause" : "resume" },
+                  })
+                }
+                onSpotifyNext={() =>
+                  executeAction({ type: "control_spotify", args: { action: "next" } })
+                }
+                onSpotifyPrev={() =>
+                  executeAction({ type: "control_spotify", args: { action: "previous" } })
+                }
+                onLockLaptop={() =>
+                  executeAction({ type: "laptop_power", args: { action: "lock" } })
+                }
+                onOpenBrowserTab={() =>
+                  executeAction({ type: "open_website", args: { new_tab: true } })
+                }
+                onScreenshot={() => void handleCaptureScreenshot()}
+                onShutdown={() =>
+                  executeAction({ type: "laptop_power", args: { action: "shutdown" } })
+                }
+                onCancelShutdown={() =>
+                  executeAction({ type: "laptop_power", args: { action: "cancel_shutdown" } })
+                }
+                onRunRoutine={(rt) => void runRoutine(rt)}
+                onAddNote={(text) =>
+                  setHardware((p) => ({
+                    ...p,
+                    notes: [{ id: `n-${Date.now()}`, text, createdAt: Date.now() }, ...p.notes],
+                  }))
+                }
+                onOpenNotesDrawer={() => {
+                  setDrawerOpen(true);
+                  setTranscriptOpen(false);
+                }}
+              />
             </div>
           </div>
         )}
@@ -1709,8 +1938,10 @@ export default function App() {
             <BridgeView
               settings={settings}
               bridge={bridge}
+              scanningTapo={scanningTapo}
               onUpdateSettings={(patch) => setSettings((p) => ({ ...p, ...patch }))}
               onTestBridge={testBridge}
+              onRediscoverTapo={handleRediscoverTapo}
             />
           )}
 

@@ -6,7 +6,9 @@ export type AppView = "assistant" | "home" | "routines" | "bridge" | "settings";
 
 export type OrbMode = "standby" | "listening" | "thinking" | "speaking" | "alert";
 
-export type OrbStyle = "classic" | "glass" | "halo";
+export type OrbStyle = "reactor" | "liquid" | "halo" | "classic" | "glass";
+
+export type HomeLayout = "focus" | "deck";
 
 export type FollowUpMode = "questions" | "always" | "never";
 
@@ -84,6 +86,7 @@ export interface JarvisSettings {
   colorwayId: string;
   customColors: CustomColorway;
   orbStyle: OrbStyle;
+  homeLayout?: HomeLayout;
   autoHideChrome: boolean;
   voiceEngine: VoiceEngine;
   neuralVoice: string;
@@ -143,6 +146,8 @@ export interface BridgeStatus {
   telegramConfigured?: boolean;
   plugConnected?: boolean;
   bulbConnected?: boolean;
+  plugIp?: string;
+  bulbIp?: string;
   recentLogs?: string[];
   laptop?: string;
 }

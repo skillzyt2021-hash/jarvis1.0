@@ -4,32 +4,33 @@ import type { JarvisSettings } from "../types";
  * Generates jarvis_ui_bridge.py which drops right beside the user's existing
  * working jarvis.py, screen.py, phone.py, config.json, and en_GB-jarvis-high.onnx.
  *
- * Includes:
- *  - Full background "Hey Jarvis" openWakeWord + Whisper listener thread
- *  - Installed Piper voice (en_GB-jarvis-high.onnx) via jarvis.speak()
- *  - Real-time mode/transcript polling for the sleek desktop UI
- *  - Zero secrets embedded or returned over HTTP
+ * Features:
+ *  - Self-healing Tapo auto-discovery fallback (matches owner hash + device type,
+ *    saves updated plug_ip / bulb_ip back to config.json automatically)
+ *  - Patches jarvis.tapo so spoken voice commands also benefit from auto-discovery
+ *  - Persistent single asyncio LOOP + single-threaded SPEAK_QUEUE (zero deadlocks)
+ *  - Background "Hey Jarvis" openWakeWord + Groq/offline Whisper + Piper voice loop
+ *  - Zero secrets ever logged or returned over HTTP
  */
 export function generateJarvisUiBridgePy(settings: JarvisSettings): string {
   return `#!/usr/bin/env python3
 """
-J.A.R.V.I.S. Desktop UI Bridge (with real Wake Word + installed Piper voice)
-Drop this file next to your working jarvis.py, screen.py, phone.py,
-config.json, and en_GB-jarvis-high.onnx.
-
-Never returns or exposes any passwords, tokens, or API keys over HTTP.
+J.A.R.V.I.S. Desktop UI Bridge
+Drop beside your working jarvis.py, screen.py, phone.py, config.json, and en_GB-jarvis-high.onnx.
+Never logs or returns any passwords, API keys, or tokens over HTTP.
 """
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
+import os
 import re
 import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
@@ -43,12 +44,17 @@ except ImportError:
 
 HOST = "127.0.0.1"
 PORT = 8765
-LOG_RING = deque(maxlen=120)
+
+# ── Runtime State & Persistent Event Loop ───────────────────────────────────
+LOG_RING = deque(maxlen=140)
 SPEAK_QUEUE = deque()
 LOCK = threading.Lock()
+TAPO_SCAN_LOCK = threading.Lock()
+LAST_AUTO_SCAN = 0.0
+OWNER_HASH_CACHE = None
+
 LOOP = asyncio.new_event_loop()
-LOOP_THREAD = threading.Thread(target=LOOP.run_forever, daemon=True)
-LOOP_THREAD.start()
+threading.Thread(target=LOOP.run_forever, daemon=True).start()
 
 STATE = {
     "mode": "standby",
@@ -62,7 +68,7 @@ STATE = {
 
 
 def run_coro(coro):
-    """Reuses one persistent event loop (like jarvis.py) instead of asyncio.run() overhead."""
+    """Execute async work on the single persistent loop."""
     return asyncio.run_coroutine_threadsafe(coro, LOOP).result()
 
 
@@ -88,14 +94,210 @@ def record_exchange(user_text: str, reply_text: str, source: str = "voice") -> i
         return STATE["event_seq"]
 
 
+def save_config_ips(cfg: dict):
+    """Atomically persist updated plug_ip / bulb_ip into local config.json."""
+    try:
+        path = jarvis.CONFIG
+        if not path.exists():
+            return
+        data = json.loads(path.read_text(encoding="utf-8"))
+        changed = False
+        for key in ("plug_ip", "bulb_ip"):
+            if cfg.get(key) and data.get(key) != cfg.get(key):
+                data[key] = cfg[key]
+                changed = True
+        if not changed:
+            return
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        log(f"Saved updated Tapo IPs to config.json ({data.get('plug_ip')}, {data.get('bulb_ip')}).")
+    except Exception as exc:
+        log(f"Could not save updated Tapo IPs: {exc}")
+
+
+# ── Self-Healing Tapo Discovery & Control ───────────────────────────────────
+def _owner_hash(cfg: dict) -> str:
+    global OWNER_HASH_CACHE
+    email = (cfg.get("email") or "").strip().lower()
+    if not email:
+        return ""
+    if OWNER_HASH_CACHE is None:
+        OWNER_HASH_CACHE = hashlib.md5(email.encode("utf-8")).hexdigest().lower()
+    return OWNER_HASH_CACHE
+
+
+def _device_meta(dev) -> dict:
+    info = getattr(dev, "device_info", None) or {}
+    if not isinstance(info, dict):
+        info = {}
+    model = str(getattr(dev, "model", "") or info.get("device_model") or "").upper()
+    dtype = str(getattr(dev, "device_type", "") or info.get("device_type") or "").upper()
+    owner = str(info.get("owner") or "").lower()
+    is_bulb = "BULB" in dtype or model.startswith("L5") or model.startswith("L6") or "LIGHT" in dtype
+    is_plug = "PLUG" in dtype or model.startswith("P1") or model.startswith("P3")
+    is_color = "L530" in model or "L535" in model or "L630" in model or getattr(dev, "is_color", False)
+    return {
+        "model": model,
+        "dtype": dtype,
+        "owner": owner,
+        "is_bulb": is_bulb,
+        "is_plug": is_plug,
+        "is_color": bool(is_color),
+    }
+
+
+def _pick_best_candidate(found: dict, which: str, owner_md5: str):
+    """Score discovered LAN devices so we select the user's plug/bulb even on busy Wi-Fi."""
+    scored = []
+    for ip, dev in found.items():
+        meta = _device_meta(dev)
+        if which == "bulb" and not meta["is_bulb"]:
+            continue
+        if which == "plug" and not meta["is_plug"]:
+            continue
+        score = 0
+        if owner_md5 and meta["owner"] and owner_md5 == meta["owner"]:
+            score += 100
+        if which == "bulb" and meta["is_color"]:
+            score += 30
+        if which == "plug" and "P110" in meta["model"]:
+            score += 15
+        scored.append((score, ip, dev, meta))
+    if not scored:
+        return None, None
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[0][1], scored[0][2]
+
+
+async def connect_tapo_ip(cfg: dict, ip: str, timeout: int = 4):
+    from kasa import Discover
+    dev = await Discover.discover_single(
+        ip,
+        username=cfg.get("email", ""),
+        password=cfg.get("password", ""),
+        discovery_timeout=timeout,
+    )
+    await dev.update()
+    return dev
+
+
+async def rediscover_tapo(cfg: dict, targets=("plug", "bulb"), force: bool = False) -> dict:
+    """Scan local Wi-Fi for Tapo devices matching the user's account and update config.json."""
+    global LAST_AUTO_SCAN
+    now = time.time()
+    if not force and (now - LAST_AUTO_SCAN) < 12.0:
+        return {"plug": cfg.get("plug_ip"), "bulb": cfg.get("bulb_ip"), "found": {}}
+
+    if not TAPO_SCAN_LOCK.acquire(blocking=False):
+        return {"plug": cfg.get("plug_ip"), "bulb": cfg.get("bulb_ip"), "found": {}}
+
+    try:
+        LAST_AUTO_SCAN = now
+        from kasa import Discover
+        log("Scanning local Wi-Fi for Tapo devices...")
+        found = await Discover.discover(
+            username=cfg.get("email", ""),
+            password=cfg.get("password", ""),
+            discovery_timeout=5,
+        )
+        owner_md5 = _owner_hash(cfg)
+        updated = {}
+        for which in targets:
+            ip, dev = _pick_best_candidate(found, which, owner_md5)
+            if not ip:
+                continue
+            try:
+                await dev.update()
+                jarvis.devices[which] = dev
+                old_ip = cfg.get(f"{which}_ip")
+                cfg[f"{which}_ip"] = ip
+                updated[which] = ip
+                if old_ip != ip:
+                    log(f"Auto-discovered Tapo {which} at new IP {ip} (was {old_ip or 'unset'}).")
+                else:
+                    log(f"Verified Tapo {which} at {ip}.")
+            except Exception as exc:
+                log(f"Found Tapo {which} at {ip} but login failed: {exc}")
+
+        if updated:
+            save_config_ips(cfg)
+        elif not found:
+            log("No Tapo devices replied to broadcast scan (check Private Wi-Fi / Firewall).")
+        return {"plug": cfg.get("plug_ip"), "bulb": cfg.get("bulb_ip"), "found": updated}
+    except Exception as exc:
+        log(f"Tapo auto-discovery error: {exc}")
+        return {"plug": cfg.get("plug_ip"), "bulb": cfg.get("bulb_ip"), "found": {}}
+    finally:
+        TAPO_SCAN_LOCK.release()
+
+
+async def _ensure_tapo(cfg: dict, which: str):
+    dev = jarvis.devices.get(which)
+    if dev is not None:
+        return dev
+
+    saved_ip = (cfg.get(f"{which}_ip") or "").strip()
+    if saved_ip:
+        try:
+            dev = await connect_tapo_ip(cfg, saved_ip, timeout=3)
+            jarvis.devices[which] = dev
+            return dev
+        except Exception as exc:
+            log(f"Tapo {which} at {saved_ip} unreachable ({exc}) — trying auto-discovery...")
+
+    await rediscover_tapo(cfg, targets=(which,), force=False)
+    dev = jarvis.devices.get(which)
+    if dev is not None:
+        return dev
+
+    saved_ip = (cfg.get(f"{which}_ip") or "").strip()
+    if saved_ip:
+        dev = await connect_tapo_ip(cfg, saved_ip, timeout=4)
+        jarvis.devices[which] = dev
+        return dev
+    raise RuntimeError(f"No Tapo {which} found on local network.")
+
+
+async def smart_tapo(cfg: dict, which: str, on: bool, brightness=None, colour=None) -> str:
+    """Drop-in replacement for jarvis.tapo() with automatic IP recovery."""
+    from kasa import Module
+    for attempt in (1, 2):
+        try:
+            dev = await _ensure_tapo(cfg, which)
+            if not on:
+                await dev.turn_off()
+                return f"Done. The {which} is off."
+            await dev.turn_on()
+            light = dev.modules.get(Module.Light) if hasattr(dev, "modules") else None
+            if light is not None:
+                if colour and colour in jarvis.COLOURS:
+                    entry = jarvis.COLOURS[colour]
+                    hue, sat = entry[0], entry[1]
+                    val = int(brightness) if brightness is not None else (entry[2] if len(entry) > 2 else 100)
+                    await light.set_hsv(hue, sat, max(5, min(100, val)))
+                elif brightness is not None:
+                    await light.set_brightness(max(5, min(100, int(brightness))))
+            return f"Done. The {which} is on."
+        except Exception as exc:
+            jarvis.devices.pop(which, None)
+            if attempt == 2:
+                log(f"Tapo {which} error: {exc}")
+                return f"I couldn't reach the {which}."
+    return f"I couldn't reach the {which}."
+
+
+# Patch jarvis.tapo so both UI actions and spoken voice commands self-heal
+jarvis.tapo = smart_tapo
+
+
+# ── Audio & Speech Queue ────────────────────────────────────────────────────
 def queue_speak(text: str):
-    """Queues speech for the single audio thread so mic & speakers never collide."""
     with LOCK:
         SPEAK_QUEUE.append(text)
 
 
 def speak_with_installed_voice(text: str):
-    """Uses your installed en_GB-jarvis-high.onnx Piper voice on the single audio thread."""
     set_mode("speaking")
     t0 = time.time()
     try:
@@ -107,9 +309,10 @@ def speak_with_installed_voice(text: str):
         set_mode("standby")
 
 
+# ── Safe Status Payload (Zero Secrets) ──────────────────────────────────────
 def safe_status(cfg: dict) -> dict:
     with LOCK:
-        logs = list(LOG_RING)[-30:]
+        logs = list(LOG_RING)[-36:]
         snapshot = dict(STATE)
     return {
         "ok": True,
@@ -143,8 +346,8 @@ def safe_status(cfg: dict) -> dict:
     }
 
 
+# ── Command Routing & Direct Actions ────────────────────────────────────────
 def quick_local_reply(text: str):
-    """Instant zero-latency answers so simple clock/date checks never hit the LLM."""
     t = re.sub(r"[^a-z ]", "", text.lower()).strip()
     if re.fullmatch(r"(?:what(?:s| is) )?(?:the )?time(?: is it| now| please)?", t) or t in ("time", "time please"):
         now = time.localtime()
@@ -188,68 +391,45 @@ async def run_jarvis_text(cfg: dict, text: str, speak_reply: bool = True, source
         return {"ok": False, "error": str(exc)}
 
 
+def _toggle_target_state(which: str) -> bool:
+    dev = jarvis.devices.get(which)
+    if dev is None:
+        return True
+    try:
+        run_coro(dev.update())
+        return not bool(dev.is_on)
+    except Exception:
+        jarvis.devices.pop(which, None)
+        return True
+
+
 def apply_action_direct(cfg: dict, action_type: str, args: dict) -> dict:
     if action_type == "control_plug":
         st = args.get("state", "toggle")
-        try:
-            if st == "toggle":
-                dev = jarvis.devices.get("plug")
-                if dev is not None:
-                    try:
-                        run_coro(dev.update())
-                        on = not bool(dev.is_on)
-                    except Exception:
-                        jarvis.devices.pop("plug", None)
-                        on = True
-                else:
-                    on = True
-            else:
-                on = st == "on"
-            reply = run_coro(jarvis.tapo(cfg, "plug", on))
-            log(f"Tapo plug -> {'ON' if on else 'OFF'}: {reply}")
-            ok = "couldn't reach" not in reply.lower()
-            return {"ok": ok, "reply": reply, "error": None if ok else reply}
-        except Exception as exc:
-            jarvis.devices.pop("plug", None)
-            msg = f"Tapo plug error: {exc}"
-            log(msg)
-            return {"ok": False, "error": msg}
+        on = _toggle_target_state("plug") if st == "toggle" else (st == "on")
+        reply = run_coro(smart_tapo(cfg, "plug", on))
+        ok = "couldn't reach" not in reply.lower()
+        log(f"Tapo plug -> {'ON' if on else 'OFF'}: {reply}")
+        return {"ok": ok, "reply": reply, "error": None if ok else reply, "plug_ip": cfg.get("plug_ip")}
 
     if action_type == "control_bulb":
         power = args.get("power")
         brightness = args.get("brightness")
-        colour = args.get("color")
-        if colour:
-            colour = str(colour).lower()
-            if colour not in jarvis.COLOURS:
-                colour = None
-        try:
-            if power == "on":
-                on = True
-            elif power == "off":
-                on = False
-            elif power == "toggle":
-                dev = jarvis.devices.get("bulb")
-                if dev is not None:
-                    try:
-                        run_coro(dev.update())
-                        on = not bool(dev.is_on)
-                    except Exception:
-                        jarvis.devices.pop("bulb", None)
-                        on = True
-                else:
-                    on = True
-            else:
-                on = True
-            reply = run_coro(jarvis.tapo(cfg, "bulb", on, brightness=brightness, colour=colour))
-            log(f"Tapo bulb -> {'ON' if on else 'OFF'}: {reply}")
-            ok = "couldn't reach" not in reply.lower()
-            return {"ok": ok, "reply": reply, "error": None if ok else reply}
-        except Exception as exc:
-            jarvis.devices.pop("bulb", None)
-            msg = f"Tapo bulb error: {exc}"
-            log(msg)
-            return {"ok": False, "error": msg}
+        colour = str(args["color"]).lower() if args.get("color") else None
+        if colour and colour not in jarvis.COLOURS:
+            colour = None
+        if power == "on":
+            on = True
+        elif power == "off":
+            on = False
+        elif power == "toggle":
+            on = _toggle_target_state("bulb")
+        else:
+            on = True
+        reply = run_coro(smart_tapo(cfg, "bulb", on, brightness=brightness, colour=colour))
+        ok = "couldn't reach" not in reply.lower()
+        log(f"Tapo bulb -> {'ON' if on else 'OFF'}: {reply}")
+        return {"ok": ok, "reply": reply, "error": None if ok else reply, "bulb_ip": cfg.get("bulb_ip")}
 
     if action_type == "control_volume":
         act = args.get("action")
@@ -276,12 +456,12 @@ def apply_action_direct(cfg: dict, action_type: str, args: dict) -> dict:
             return {"ok": True, "reply": jarvis.play(q)}
 
     if action_type == "laptop_power":
-        act = args.get("action")
         cmd_map = {
             "lock": "lock my laptop",
             "shutdown": "shutdown",
             "cancel_shutdown": "cancel shutdown",
         }
+        act = args.get("action")
         if act in cmd_map:
             return run_coro(run_jarvis_text(cfg, cmd_map[act], speak_reply=True))
 
@@ -315,12 +495,11 @@ def _jarvis_log_print(*args, **kwargs):
         log(msg)
 
 
-# Mirror jarvis.py's own console messages (offline hearing fallback, rate limits, voice errors) into Live Bridge Log
 jarvis.print = _jarvis_log_print
 
 
+# ── Background Voice & Wake Loop ────────────────────────────────────────────
 def voice_loop(cfg: dict):
-    """Real background Hey Jarvis wake word + Whisper + installed Piper voice loop."""
     try:
         from faster_whisper import WhisperModel
         from openwakeword.model import Model
@@ -329,11 +508,10 @@ def voice_loop(cfg: dict):
         return
 
     if cfg.get("groq_key"):
-        log("Hearing: Groq whisper-large-v3-turbo (fast, best for accents & dictation)")
+        log("Hearing: Groq whisper-large-v3-turbo")
     else:
-        log(f"Hearing: OFFLINE CPU {jarvis.WHISPER} (slower — groq_key missing in config.json)")
+        log(f"Hearing: OFFLINE CPU {jarvis.WHISPER} (groq_key missing in config.json)")
 
-    log(f"Loading Whisper ({jarvis.WHISPER}) and Hey Jarvis wake model...")
     try:
         ears = WhisperModel(jarvis.WHISPER, device="cpu", compute_type="int8")
         wake = Model(wakeword_models=["hey_jarvis"], inference_framework="onnx")
@@ -348,7 +526,7 @@ def voice_loop(cfg: dict):
         except Exception as exc:
             log(f"Piper preload warning: {exc}")
     else:
-        log(f"Note: {jarvis.PIPER_FILE.name} not found next to jarvis.py — will use backup voice ({jarvis.VOICE}).")
+        log(f"Note: {jarvis.PIPER_FILE.name} not found — using backup voice ({jarvis.VOICE}).")
 
     hints = "Jarvis, Vivaldi, Spotify, Tapo"
 
@@ -449,6 +627,7 @@ def voice_loop(cfg: dict):
         set_mode("standby")
 
 
+# ── HTTP Bridge Server ──────────────────────────────────────────────────────
 def make_handler(cfg: dict):
     class BridgeHandler(BaseHTTPRequestHandler):
         def _cors(self):
@@ -511,6 +690,13 @@ def make_handler(cfg: dict):
                 self._json(200, safe_status(cfg))
                 return
 
+            if self.path == "/tapo/rediscover":
+                res = run_coro(rediscover_tapo(cfg, targets=("plug", "bulb"), force=True))
+                payload = safe_status(cfg)
+                payload["discovered"] = res.get("found", {})
+                self._json(200, payload)
+                return
+
             if self.path == "/action":
                 res = apply_action_direct(cfg, str(data.get("type", "")), data.get("args") or {})
                 self._json(200 if res.get("ok") else 400, res)
@@ -562,6 +748,7 @@ def main():
 
     cfg = jarvis.setup_config()
     server.RequestHandlerClass = make_handler(cfg)
+
     if cfg.get("spotify_id"):
         try:
             jarvis.connect_spotify(cfg["spotify_id"])
@@ -570,18 +757,20 @@ def main():
             log(f"Spotify not connected: {exc}")
 
     async def warmup():
+        need_scan = []
         for which in ("plug", "bulb"):
-            if cfg.get(f"{which}_ip"):
-                try:
-                    from kasa import Discover
-                    dev = await Discover.discover_single(
-                        cfg[f"{which}_ip"], username=cfg["email"], password=cfg["password"]
-                    )
-                    await dev.update()
-                    jarvis.devices[which] = dev
-                    log(f"Connected to Tapo {which} ({cfg[f'{which}_ip']}).")
-                except Exception as exc:
-                    log(f"Couldn't reach Tapo {which} yet: {exc}")
+            ip = (cfg.get(f"{which}_ip") or "").strip()
+            if not ip:
+                need_scan.append(which)
+                continue
+            try:
+                dev = await connect_tapo_ip(cfg, ip, timeout=3)
+                jarvis.devices[which] = dev
+                log(f"Connected to Tapo {which} ({ip}).")
+            except Exception:
+                need_scan.append(which)
+        if need_scan:
+            await rediscover_tapo(cfg, targets=tuple(need_scan), force=True)
 
     asyncio.run_coroutine_threadsafe(warmup(), LOOP)
     threading.Thread(target=voice_loop, args=(cfg,), daemon=True).start()

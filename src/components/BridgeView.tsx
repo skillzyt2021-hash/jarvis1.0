@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Check, Download, RefreshCw, ShieldAlert } from "lucide-react";
+import { Check, Download, Radar, RefreshCw } from "lucide-react";
 import type { BridgeStatus, JarvisSettings } from "../types";
-import { WORKING_JARVIS_FILES } from "../lib/defaults";
+import { DEFAULT_SETTINGS, WORKING_JARVIS_FILES } from "../lib/defaults";
+import { getContrastingTextColor } from "../lib/theme";
 import {
   downloadTextFile,
   generateJarvisUiBridgePy,
@@ -11,17 +12,22 @@ import {
 interface BridgeViewProps {
   settings: JarvisSettings;
   bridge: BridgeStatus;
+  scanningTapo: boolean;
   onUpdateSettings: (patch: Partial<JarvisSettings>) => void;
   onTestBridge: () => Promise<void>;
+  onRediscoverTapo: () => Promise<void>;
 }
 
 export function BridgeView({
   settings,
   bridge,
+  scanningTapo,
   onUpdateSettings,
   onTestBridge,
+  onRediscoverTapo,
 }: BridgeViewProps) {
   const [testing, setTesting] = useState(false);
+  const accentFg = getContrastingTextColor((settings.customColors || DEFAULT_SETTINGS.customColors).primary);
 
   const appUrl = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
 
@@ -34,14 +40,17 @@ export function BridgeView({
     }
   };
 
+  const activePlugIp = bridge.plugIp || settings.plugIp;
+  const activeBulbIp = bridge.bulbIp || settings.bulbIp;
+
   const modules = [
     { label: "Piper Voice (en_GB-jarvis-high.onnx)", active: bridge.piperReady },
     { label: "Groq Brain", active: bridge.groqConfigured },
     { label: "Gemini Backup Brain", active: bridge.geminiConfigured },
     { label: "Spotify Premium", active: bridge.spotifyConfigured },
     { label: "Telegram Phone Bot", active: bridge.telegramConfigured },
-    { label: `Tapo Plug (${settings.plugIp})`, active: bridge.plugConnected },
-    { label: `Tapo Bulb (${settings.bulbIp})`, active: bridge.bulbConnected },
+    { label: `Tapo Plug (${activePlugIp})`, active: bridge.plugConnected },
+    { label: `Tapo Bulb (${activeBulbIp})`, active: bridge.bulbConnected },
   ];
 
   return (
@@ -57,9 +66,8 @@ export function BridgeView({
             </p>
           </div>
           <span
-            className="text-xs font-semibold px-3 py-1 rounded-full"
+            className="text-xs font-medium"
             style={{
-              background: bridge.connected ? "rgba(48, 209, 88, 0.16)" : "var(--surface-subtle)",
               color: bridge.connected ? "#30d158" : "var(--text-secondary)",
             }}
           >
@@ -67,15 +75,26 @@ export function BridgeView({
           </span>
         </div>
 
-        {/* Security Notice (never echoes any secret values) */}
-        <section className="apple-card rounded-2xl p-4 flex items-start gap-3.5 border-amber-500/30">
-          <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
-          <div className="text-xs text-[var(--text-secondary)] leading-relaxed">
-            <p className="font-semibold text-[var(--text-primary)] mb-0.5">
-              Rotate the keys inside your attached config.json
+        {/* Tapo Self-Healing Auto-Discovery */}
+        <section className="apple-card rounded-2xl p-4 sm:px-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+              Tapo Auto-Discovery
+            </h2>
+            <p className="text-xs text-[var(--text-secondary)] mt-0.5 leading-relaxed">
+              The updated <span className="font-mono-num">jarvis_ui_bridge.py</span> automatically finds your plug and bulb if your router changes their IPs and saves them back to <span className="font-mono-num">config.json</span>.
             </p>
-            Your <span className="font-mono-num">config.json</span> was attached with plaintext passwords and API tokens. None of them are loaded into this app. For safety, replace your Groq key, Gemini key, Tapo password, and Telegram bot token (send <span className="font-mono-num">/revoke</span> to @BotFather) when you get a moment.
           </div>
+          <button
+            type="button"
+            disabled={scanningTapo || !bridge.connected}
+            onClick={() => void onRediscoverTapo()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition hover:brightness-110 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+            style={{ background: "var(--accent)", color: accentFg }}
+          >
+            <Radar className={`w-3.5 h-3.5 ${scanningTapo ? "animate-spin" : ""}`} />
+            <span>{scanningTapo ? "Scanning…" : "Scan Tapo Network"}</span>
+          </button>
         </section>
 
         {/* Connection Endpoint */}
@@ -92,8 +111,8 @@ export function BridgeView({
               type="button"
               disabled={testing}
               onClick={handleTest}
-              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold text-white transition hover:brightness-110 disabled:opacity-50 cursor-pointer whitespace-nowrap"
-              style={{ background: "var(--accent)" }}
+              className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition hover:brightness-110 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+              style={{ background: "var(--accent)", color: accentFg }}
             >
               <RefreshCw className={`w-4 h-4 ${testing ? "animate-spin" : ""}`} />
               <span>{testing ? "Checking..." : "Connect"}</span>
